@@ -1,0 +1,1752 @@
+"""
+camrig_core - camera_rig_3d / camera_rig_2d の共通コード (td-utils/lib/camrig)
+
+各モジュール (Base COMP) の中に Text DAT「camrig_core」(File = このファイル) を置き、
+拡張 (CameraRig3dExt / CameraRig2dExt) が CameraRigBase を継承して次元 (T = '3d' / '2d') を決める。
+
+  class CameraRig3dExt(camrig_core.CameraRigBase):
+      T = '3d'
+      EXT_NAME = 'CameraRig3dExt'     # クラス名と同じにする (op(...).ext.<EXT_NAME> で呼び戻すため)
+      TITLE = 'camera_rig_3d'         # Textport / ポップアップの表示名
+
+拡張がするのはイベントの処理だけ。毎フレームの計算は Script CHOP (cams / outs / state) の onCook が
+CookCams / CookOuts / CookState を呼んで行う。
+
+内部のオペレーター (camrig_setup.Setup が作る)
+  clock      Constant CHOP : absTime.frame を出す。Script CHOP を毎フレーム cook させる (タイムラインが止まっていても)
+  cams       Script CHOP   : カメラ 1 台 = 1 サンプル (Sequence Cam のブロック順)。モーション適用後の値 (CAM_CHANS)
+  outs       Script CHOP   : 1 サンプル。ブレンド + インパクト後の値 (OUT_CHANS)
+  state      Script CHOP   : out2 に出す状態チャンネル (stateChans。cam3d tx3d theta3d speed3d ... のように末尾に次元)
+  rig_state  Table DAT     : スイッチ / ブレンドの状態 (key / value。拡張が書き、outs と state が読む)
+  cam<T>_<n> : Camera COMP : Cam のブロック n のカメラ (拡張が作る / 消す。番号は 1 始まり)
+  cam_out_<T>: 出力カメラ (拡張が作る。outs を読む)
+  インパクトの状態は rig_state ではなく拡張のメモリ (self.impact) に持つ
+
+パラメータ名 (同じ COMP の中で、どの Sequence 名もどのブロックの基本名とも重ならないこと)
+  Sequence Cam (ブロック: Name / Group / Motion / ...)  Sequence Grp (ブロック: Label)
+  Switch: Swgroup / Sworder / Swupdate / Swindex / Swblendtime / Swblendease
+  Impact: Impact (Pulse) / Impduration / Impattack / Impattackease / Impreleaseease / Impspinease / Impspin / Impspindir / Impzoom / Impswitchpeak
+  Render: Rendergeo / Renderlights (3D) / Resolution / Bgcolor / Dofquality / Dofmaxradius (3D)
+  Control: Rebuildcams / Checkrotation (3D)   Preset: Jsonfile / Jsonexport / Jsonimport
+
+回転の規約 (ROT_ORDER)
+  カメラは -Z 方向を向く。向き (カメラ位置 -> 注視点) と roll から
+	ry = atan2(-fx, -fz)   (ヨー: ワールド Y 軸まわり)
+	rx = asin(fy)          (ピッチ: ローカル X 軸まわり)
+	rz = roll              (ロール: 視線の軸まわり)
+  R = Ry * Rx * Rz。TD の Rotate Order は 'zxy' (ROT_ORDER)。ずれるときは CheckRotation() で確認する
+"""
+
+import json
+import math
+import os
+import random
+import re
+
+CORE_VERSION = 5                 # このファイルの版 (camrig_setup が古い DAT を検出する)
+TAU = math.pi * 2.0
+DIMS = ('3d', '2d')
+CAM_SEQ = 'Cam'                  # カメラの Sequence 名
+GRP_SEQ = 'Grp'                  # グループの Sequence 名 (ブロックの基本名は Label)
+SWITCH_PAGE = 'Switch'
+IMPACT_PAGE = 'Impact'
+# 拡張が作るカメラ COMP の配置 (setup のノードより右。重なるときは下へずらす)
+CAM_COL_X = 1300
+CAM_TOP_Y = 300
+CAM_ROW_H = 200
+CAM_GAP = 20
+NONE = '__none__'                # グループなしのメニューの項目名 (ラベルは (none))
+ROT_ORDER = 'zxy'
+CAM2D_Z = 10.0                   # 2D カメラの z (平行投影なので見え方には影響しない)
+DEF_EL = math.radians(15.0)      # 3D カメラの基準の仰角
+ROLL_MAX_DEG = 10.0              # Rotation Strength = 1 のときのロールの振れ幅 (度)
+PRESET_FORMAT = 'camera_rig_preset'
+PRESET_VERSION = 5               # 5 = 3D / 2D のモジュールに分けた (dim を持つ)。4 以前のファイルは同じ次元の部分を読む
+PRESET_SKIP = ('Swindex',)       # 保存しない (読込で切り替えが起きる)
+PRESET_MOTION_ALIAS = {'3d_spiral': '3d_orbit', '3d_pass': '3d_flythrough',
+					   '3d_dolly': '3d_static', '3d_truck': '3d_static', '3d_crane': '3d_static', '3d_arc': '3d_static',
+					   '3d_drift': '3d_static', '3d_push': '3d_static', '3d_slide': '3d_static',
+					   '2d_push': '2d_static', '2d_slide': '2d_static'}   # 古いプリセットのモーション名の読み替え
+
+CAM_CHANS = ('tx', 'ty', 'tz', 'rx', 'ry', 'rz', 'fov', 'ortho',
+			 'tgtx', 'tgty', 'tgtz', 'roll', 'focus', 'aperture', 'dof', 'valid')
+BLEND_KEYS = ('tx', 'ty', 'tz', 'tgtx', 'tgty', 'tgtz', 'roll', 'fov', 'ortho', 'focus', 'aperture', 'dof')
+OUT_CHANS = ('tx', 'ty', 'tz', 'rx', 'ry', 'rz', 'fov', 'ortho',
+			 'tgtx', 'tgty', 'tgtz', 'roll', 'focus', 'aperture', 'dof')
+# rig_state の行 (0 行目はヘッダー key / value)
+#   acts = カメラごとの最後に切り替わった時刻 (JSON のリスト。ショット時間 tau = now - acts[i])
+#   dirs = カメラごとの往復の向き (JSON のリスト。今は常に +1)
+STATE_ROWS = ('cur', 'prev', 'start', 'time', 'ease', 'snap', 'group', 'count', 'acts', 'dirs')
+STATE_ROW = {k: i + 1 for i, k in enumerate(STATE_ROWS)}
+STATE_DEFAULTS = {'cur': '0', 'prev': '0', 'start': '0', 'time': '0', 'ease': 'smooth', 'snap': '',
+				  'group': '0', 'count': '0', 'acts': '[]', 'dirs': '[]'}
+
+CAM_EXPR_MAP = (('tx', 'tx'), ('ty', 'ty'), ('tz', 'tz'), ('rx', 'rx'), ('ry', 'ry'), ('rz', 'rz'),
+				('fov', 'fov'), ('orthowidth', 'ortho'))
+
+MOTIONS_3D = (('3d_static', 'Static'), ('3d_orbit', 'Orbit'), ('3d_flythrough', 'Fly-through'),
+			  ('3d_dollyzoom', 'Dolly Zoom'))
+MOTIONS_2D = (('2d_static', 'Static'), ('2d_pan', 'Pan'), ('2d_zoom', 'Zoom'),
+			  ('2d_rotate', 'Rotate'), ('2d_float', 'Float'))
+MOTION_NAMES_3D = [m for m, _ in MOTIONS_3D]
+MOTION_LABELS_3D = [l for _, l in MOTIONS_3D]
+MOTION_NAMES_2D = [m for m, _ in MOTIONS_2D]
+MOTION_LABELS_2D = [l for _, l in MOTIONS_2D]
+MOTION_SET_3D = frozenset(MOTION_NAMES_3D)
+MOTION_SET_2D = frozenset(MOTION_NAMES_2D)
+
+_RE_CAM_NAME = re.compile(r'^cam(3d|2d)_(\d+)$')        # カメラの COMP 名
+_RE_CAM_PAR = re.compile(r'^Cam(?:\d+name)?$')           # Sequence のヘッダー / ブロックの Name
+_RE_GROUP_PAR = re.compile(r'^Grp(?:\d+label)?$')        # グループの Sequence のヘッダー / ブロックの Label
+
+
+STATE_BASE = ('cam', 'prev', 'blend', 'group', 'count', 'impact', 'tx', 'ty', 'tz', 'theta', 'phi', 'speed')
+
+
+def stateChans(dim):
+	"""state (out2) のチャンネル名。末尾に次元 (3d / 2d) を付ける (3D と 2D の out2 を Merge しても重ならないように)。
+	   cam / prev = 0 始まり (なし = -1)  blend = ブレンドの進み 0〜1  group = Active Group の番号  count = カメラの台数
+	   impact = インパクトのエンベロープ 0〜1
+	   tx ty tz = 出力カメラの位置  theta / phi = 注視点から見たカメラの向き (度。Fly-through の Theta / Phi と同じ規約:
+	   theta = ワールド Y 軸まわりの方位角で 0 = +Z 側、phi = 水平からの仰角。2D は +Z から見るので常に theta 0 / phi 0)
+	   speed = カメラの位置の速さ (単位/秒)。3D は viewspeed (視線の角速度 度/秒) も付く"""
+	base = STATE_BASE + (('viewspeed',) if dim == '3d' else ())
+	return tuple(n + dim for n in base)
+
+
+def viewAngles(pos, tgt):
+	"""注視点から見たカメラ位置の向き (theta, phi) を度で返す。solve3d の Fly-through の a = (sinθcosφ, sinφ, cosθcosφ) の逆"""
+	dx, dy, dz = pos[0] - tgt[0], pos[1] - tgt[1], pos[2] - tgt[2]
+	h = math.hypot(dx, dz)
+	if h < 1e-9 and abs(dy) < 1e-9:
+		return 0.0, 0.0
+	theta = math.degrees(math.atan2(dx, dz)) if h > 1e-9 else 0.0
+	return theta, math.degrees(math.atan2(dy, h))
+
+
+def runLater(script, *args, frames=1):
+	"""script を frames フレーム後に実行する (delayRef = TDResources で、タイムラインが止まっていても実行される)"""
+	ref = getattr(op, 'TDResources', None)
+	if ref is not None:
+		run(script, *args, delayFrames=frames, delayRef=ref)
+	else:
+		run(script, *args, delayFrames=frames)
+
+
+# ----------------------------------------------------------------------
+# イージング (tdlerp と同じ。x: 0〜1 -> 0〜1)
+# ----------------------------------------------------------------------
+EASES = {
+	'linear':     lambda x: x,
+	'smooth':     lambda x: x * x * (3 - 2 * x),
+	'smoother':   lambda x: x * x * x * (x * (6 * x - 15) + 10),
+	'in':         lambda x: x * x * x,
+	'out':        lambda x: 1 - (1 - x) ** 3,
+	'inout':      lambda x: 4 * x * x * x if x < 0.5 else 1 - (-2 * x + 2) ** 3 / 2,
+	'expo_out':   lambda x: 1.0 if x >= 1 else 1 - 2 ** (-10 * x),
+	'sine_inout': lambda x: -(math.cos(math.pi * x) - 1) / 2,
+}
+EASE_NAMES = list(EASES)
+
+
+def Ease(name, x):
+	x = 0.0 if x < 0 else 1.0 if x > 1 else x
+	f = EASES.get(name)
+	if f is None:
+		raise ValueError('[camrig] unknown ease %r (%s)' % (name, ', '.join(EASES)))
+	return f(x)
+
+
+def Lerp(a, b, t):
+	return a + (b - a) * t
+
+
+def _ease(name, x):
+	"""毎フレーム用: 未知の名前は smooth にする"""
+	return Ease(name if name in EASES else 'smooth', x)
+
+
+def _easeOr(name, default):
+	return EASES.get(name) or EASES[default]
+
+
+def wrap180(deg):
+	return (deg + 180.0) % 360.0 - 180.0
+
+
+# ----------------------------------------------------------------------
+# ノイズ (滑らかな値ノイズ)
+# ----------------------------------------------------------------------
+def _hash(i, seed):
+	n = (int(i) * 374761393 + int(seed) * 668265263) & 0xFFFFFFFF
+	n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
+	n ^= n >> 16
+	return n / 4294967296.0
+
+
+def Noise1(x, seed=0):
+	"""-1〜1 の滑らかなノイズ (1 単位ごとに格子点。smoothstep で補間)"""
+	i = math.floor(x)
+	f = x - i
+	a = _hash(i, seed) * 2.0 - 1.0
+	b = _hash(i + 1, seed) * 2.0 - 1.0
+	s = f * f * (3.0 - 2.0 * f)
+	return a + (b - a) * s
+
+
+# ----------------------------------------------------------------------
+# カメラの計算 (純粋な関数。TD に依存しない)
+# ----------------------------------------------------------------------
+ORBIT_AXES = (('x', 'X'), ('y', 'Y'), ('z', 'Z'))
+ORBIT_AXIS_NAMES = [n for n, _ in ORBIT_AXES]
+ORBIT_AXIS_LABELS = [l for _, l in ORBIT_AXES]
+_AXIS_VEC = {'x': (1.0, 0.0, 0.0), 'y': (0.0, 1.0, 0.0), 'z': (0.0, 0.0, 1.0)}
+
+
+def axisVec(name):
+	return _AXIS_VEC.get(str(name).lower(), _AXIS_VEC['y'])
+
+
+def axisNameFromXYZ(x, y, z):
+	"""古い Axis (XYZ) の値から、いちばん大きい成分の軸名 (古いプリセットの読み替え用)"""
+	c = [abs(float(x)), abs(float(y)), abs(float(z))]
+	return ORBIT_AXIS_NAMES[c.index(max(c))] if max(c) > 0 else 'y'
+
+
+def axisBasis(axis, dirSign=1.0):
+	"""軸の向き a と、a と上方向に直交する横向き s を返す (a がほぼ上向きなら上方向の代わりに X)"""
+	ax, ay, az = float(axis[0]), float(axis[1]), float(axis[2])
+	n = math.sqrt(ax * ax + ay * ay + az * az)
+	if n < 1e-9:
+		ax, ay, az, n = 1.0, 0.0, 0.0, 1.0
+	ax, ay, az = ax / n, ay / n, az / n
+	ref = (0.0, 1.0, 0.0) if abs(ay) < 0.95 else (1.0, 0.0, 0.0)
+	sx = ay * ref[2] - az * ref[1]
+	sy = az * ref[0] - ax * ref[2]
+	sz = ax * ref[1] - ay * ref[0]
+	m = math.sqrt(sx * sx + sy * sy + sz * sz) or 1.0
+	d = 1.0 if dirSign >= 0 else -1.0
+	return (ax * d, ay * d, az * d), (sx / m, sy / m, sz / m)
+
+
+def impactEnv(x, a, attackEase='smooth', releaseEase='expo_out'):
+	"""インパクトのエンベロープ。x = 経過 / 長さ、a = Attack。x <= 0 と x >= 1 は 0"""
+	a = max(0.05, min(0.95, a))
+	if x <= 0.0 or x >= 1.0:
+		return 0.0
+	if x < a:
+		return _easeOr(attackEase, 'smooth')(x / a)
+	return 1.0 - _easeOr(releaseEase, 'expo_out')((x - a) / (1.0 - a))
+
+
+def impactZoom(zoom, env):
+	"""ズームの倍率 = 2 ^ (Zoom * env)。Zoom は -1〜1"""
+	return 2.0 ** (max(-1.0, min(1.0, zoom)) * env)
+
+
+def impactSpinProgress(x, a, spinEase='smooth'):
+	"""回転の進み 0〜1 = spinEase(min(1, x / Attack))。終わったあとも 1"""
+	if x <= 0.0:
+		return 0.0
+	a = max(0.05, min(0.95, a))
+	return _easeOr(spinEase, 'smooth')(min(1.0, x / a))
+
+
+def solve3d(motion, t, speed, amt, dist, fov, rot, tgt, shake=False, shakeAmt=0.0,
+			tau=0.0, axis=(1.0, 0.0, 0.0), dirSign=1.0, orbitSpeed=0.0, rollSpeed=0.0,
+			shakeSpeed=1.0, axisOffset=2.5, theta=0.0, phi=15.0):
+	"""3D カメラ。戻り値: (位置 [x, y, z], 注視点 [x, y, z], fov (度), roll (度))
+	   t = 絶対時間 (秒)、speed = サイクル/秒、amt = 大きさ、rot = Rotation Strength、axis = Orbit の軸、
+	   theta / phi = Fly-through の端の向き (度)、orbitSpeed / rollSpeed = 度/秒 (tau / dirSign は互換のため残す)"""
+	if motion not in MOTION_SET_3D:
+		motion = '3d_static'
+	dist = max(dist, 1e-3)
+	u = TAU * speed * t
+	az = 0.0
+	el = DEF_EL
+	along = dist
+	fv = fov
+	if motion == '3d_dollyzoom':
+		k = max(0.2, 1.0 - 0.5 * amt * math.sin(u))
+		along = dist * k
+		fv = min(170.0, math.degrees(2.0 * math.atan(math.tan(math.radians(fov) * 0.5) / k)))
+	roll = 0.0
+	if motion != '3d_static' and rot != 0.0:
+		roll = rot * ROLL_MAX_DEG * math.sin(u + 1.3)
+	ce = math.cos(el)
+	back = (math.sin(az) * ce, math.sin(el), math.cos(az) * ce)
+	pos = [tgt[k] + back[k] * along for k in range(3)]
+	tg = [float(tgt[0]), float(tgt[1]), float(tgt[2])]
+	if motion == '3d_orbit':
+		a, e1 = axisBasis(axis, 1.0)
+		e2 = (a[1] * e1[2] - a[2] * e1[1], a[2] * e1[0] - a[0] * e1[2], a[0] * e1[1] - a[1] * e1[0])
+		th = amt * u
+		c, sn = math.cos(th), math.sin(th)
+		pos = [tgt[k] + a[k] * axisOffset + dist * (c * e1[k] + sn * e2[k]) for k in range(3)]
+	elif motion == '3d_flythrough':
+		th, ph = math.radians(theta), math.radians(phi)
+		a = (math.sin(th) * math.cos(ph), math.sin(ph), math.cos(th) * math.cos(ph))
+		s = axisBasis(a, 1.0)[1]
+		sn, c = math.sin(u), math.cos(u)
+		pos = [tgt[k] + a[k] * dist * c + s[k] * 0.3 * dist * amt * sn * abs(sn) for k in range(3)]
+	if orbitSpeed:
+		th = math.radians(orbitSpeed * t)
+		c, sn2 = math.cos(th), math.sin(th)
+		for q in (pos, tg):
+			dx, dz = q[0] - tgt[0], q[2] - tgt[2]
+			q[0] = tgt[0] + dx * c + dz * sn2
+			q[2] = tgt[2] - dx * sn2 + dz * c
+	if shake and shakeAmt:
+		s = 9.0 * t * shakeSpeed
+		a = shakeAmt * 0.01 * dist
+		pos[0] += a * Noise1(s, 11)
+		pos[1] += a * Noise1(s * 1.13 + 5.3, 12)
+		pos[2] += a * Noise1(s * 0.91 + 9.1, 13)
+		b = a * 0.5
+		tg[0] += b * Noise1(s * 1.07 + 2.2, 14)
+		tg[1] += b * Noise1(s * 0.97 + 7.7, 15)
+		tg[2] += b * Noise1(s * 1.21 + 3.9, 16)
+	if rollSpeed:
+		roll = wrap180(roll + rollSpeed * t)
+	return pos, tg, fv, roll
+
+
+def solve2d(motion, t, speed, amt, width, rot, tau=0.0, rollSpeed=0.0):
+	"""2D カメラ。戻り値: (x, y, 見える範囲の幅 (Ortho Width), rz (度))"""
+	if motion not in MOTION_SET_2D:
+		motion = '2d_static'
+	width = max(width, 1e-6)
+	u = TAU * speed * t
+	xn = speed * t * 4.0
+	x = y = 0.0
+	w = width
+	rz = 0.0
+	if motion == '2d_pan':
+		x = 0.25 * width * amt * math.sin(u)
+	elif motion == '2d_zoom':
+		w = width * math.exp(-0.4 * amt * math.sin(u))
+	elif motion == '2d_rotate':
+		rz = math.degrees(amt * u)
+	elif motion == '2d_float':
+		x = 0.1 * width * amt * Noise1(xn, 1)
+		y = 0.1 * width * amt * Noise1(xn, 2)
+		w = width * (1.0 + 0.05 * amt * Noise1(xn, 3))
+		rz = 3.0 * amt * Noise1(xn, 4)
+	if motion != '2d_static' and rot != 0.0:
+		rz += rot * ROLL_MAX_DEG * math.sin(u + 0.7)
+	if rollSpeed:
+		rz += rollSpeed * t
+	return x, y, w, wrap180(rz)
+
+
+def lookAngles(pos, tgt, roll):
+	"""カメラ位置 -> 注視点の向きから (rx, ry, rz) を度で返す"""
+	fx, fy, fz = tgt[0] - pos[0], tgt[1] - pos[1], tgt[2] - pos[2]
+	n = math.sqrt(fx * fx + fy * fy + fz * fz)
+	if n < 1e-9:
+		fx, fy, fz, n = 0.0, 0.0, -1.0, 1.0
+	fx, fy, fz = fx / n, fy / n, fz / n
+	rx = math.degrees(math.asin(max(-1.0, min(1.0, fy))))
+	ry = math.degrees(math.atan2(-fx, -fz)) if math.hypot(fx, fz) > 1e-6 else 0.0
+	return rx, ry, wrap180(roll)
+
+
+def blendCams(a, b, e):
+	"""a から b へ e (イージング後) で混ぜる。roll は最短の角度で補間する"""
+	out = {}
+	for k in BLEND_KEYS:
+		out[k] = a[k] + (b[k] - a[k]) * e
+	out['roll'] = a['roll'] + wrap180(b['roll'] - a['roll']) * e
+	return out
+
+
+def finishOut(d):
+	"""BLEND_KEYS の dict から rx ry rz を付けた OUT_CHANS の dict を作る"""
+	rx, ry, rz = lookAngles((d['tx'], d['ty'], d['tz']), (d['tgtx'], d['tgty'], d['tgtz']), d['roll'])
+	o = {k: d[k] for k in BLEND_KEYS}
+	o['rx'], o['ry'], o['rz'] = rx, ry, rz
+	return o
+
+
+def impactOut3d(o, k, rollAdd):
+	"""3D: 位置を注視点を中心に k 倍し、roll に rollAdd を足す"""
+	d = {key: o[key] for key in BLEND_KEYS}
+	for a, b in (('tx', 'tgtx'), ('ty', 'tgty'), ('tz', 'tgtz')):
+		d[a] = d[b] + (d[a] - d[b]) * k
+	d['roll'] = wrap180(d['roll'] + rollAdd)
+	return finishOut(d)
+
+
+def impactOut2d(o, k, rzAdd):
+	"""2D: Ortho Width を k 倍し、rz に rzAdd を足す"""
+	r = dict(o)
+	r['ortho'] = o['ortho'] * k
+	r['rz'] = wrap180(o['rz'] + rzAdd)
+	r['roll'] = r['rz']
+	return r
+
+
+def defaultOut():
+	return {'tx': 0.0, 'ty': 0.0, 'tz': 10.0, 'rx': 0.0, 'ry': 0.0, 'rz': 0.0, 'fov': 45.0, 'ortho': 2.0,
+			'tgtx': 0.0, 'tgty': 0.0, 'tgtz': 0.0, 'roll': 0.0, 'focus': 10.0, 'aperture': 0.0, 'dof': 0.0}
+
+
+def blendProgress(st, now):
+	"""ブレンドの進み 0〜1 (イージング前)。終わっている / ブレンドしないときは 1"""
+	if st['cur'] == 0 or st['time'] <= 0.0:
+		return 1.0
+	return max(0.0, min(1.0, (now - st['start']) / st['time']))
+
+
+# ----------------------------------------------------------------------
+# プリセットの変換 (純粋な関数)
+# ----------------------------------------------------------------------
+def presetFromV2(data):
+	"""version 2 以前 (Control ページの Preset 機能) のファイルを version 4 の形にする"""
+	out = {}
+	if 'cam3d' in data:
+		out['cameras_3d'] = data['cam3d'].get('blocks', [])
+	if 'cam2d' in data:
+		out['cameras_2d'] = [{(k[:-2] if k.endswith('2d') else k): v for k, v in b.items()}
+							 for b in data['cam2d'].get('blocks', [])]
+	if 'group' in data:
+		out['groups'] = [b.get('label', b.get('name', '')) for b in data['group'].get('blocks', [])]
+	pars = data.get('pars', {})
+	if pars:
+		out['switch_3d'] = {k: v for k, v in pars.items() if k.startswith('S3d')}
+		out['switch_2d'] = {k: v for k, v in pars.items() if k.startswith('S2d')}
+		out['impact'] = {k: v for k, v in pars.items() if k.startswith('I3d') or k.startswith('I2d')}
+	return out
+
+
+def presetFromV4(data, dim):
+	"""version 4 以前 (3D / 2D が 1 つの camera_rig) のファイルから、次元 dim の部分を version 5 の形で取り出す。
+	   S3d<x> / S2d<x> -> Sw<x>、I3d<x> / I2d<x> -> Imp<x> (Pulse の I<dim>impact は除く)"""
+	out = {}
+	if data.get('cameras_' + dim) is not None:
+		out['cameras'] = data['cameras_' + dim]
+	g = data.get('groups_' + dim)
+	if g is None:
+		g = data.get('groups')                  # version 3 以前: グループは 3D / 2D 共通
+	if g is not None:
+		out['groups'] = g
+	sw = data.get('switch_' + dim)
+	if isinstance(sw, dict):
+		pre = 'S' + dim
+		out['switch'] = {'Sw' + k[len(pre):]: v for k, v in sw.items() if k.startswith(pre)}
+	im = data.get('impact')
+	if isinstance(im, dict):
+		pre = 'I' + dim
+		out['impact'] = {'Imp' + k[len(pre):]: v for k, v in im.items()
+						 if k.startswith(pre) and k[len(pre):] != 'impact'}
+	return out
+
+
+def fixCamBlock(dim, b):
+	"""プリセットのカメラのブロックを今の形に直す (古い Axis XYZ -> Orbitaxis、廃止したモーション名の読み替え)"""
+	b = dict(b)
+	if dim == '3d' and 'orbitaxis' not in b and 'axisx' in b:
+		b['orbitaxis'] = axisNameFromXYZ(b.get('axisx', 0), b.get('axisy', 0), b.get('axisz', 0))
+	if 'motion' in b:
+		b['motion'] = PRESET_MOTION_ALIAS.get(b['motion'], b['motion'])
+	return b
+
+
+# ----------------------------------------------------------------------
+# 拡張の基底クラス (次元 1 つ分)
+# ----------------------------------------------------------------------
+class CameraRigBase:
+	T = '3d'                      # 次元 ('3d' / '2d')。サブクラスで決める
+	EXT_NAME = 'CameraRigBase'    # 拡張の名前 (= サブクラスのクラス名)
+	TITLE = 'camera_rig'          # Textport / ポップアップの表示名
+
+	def __init__(self, ownerComp):
+		self.ownerComp = ownerComp
+		self.state = self._newState()   # cur / prev / start / time / ease / snap
+		self.groupNames = []            # 前回のグループ名の一覧 (名前の変更の検出用)
+		self._camSig = None             # 前回のカメラの名前 (増減の検出用)
+		self._warned = set()
+		self._errSeen = set()
+		self._snapKey = None
+		self._snapVal = None
+		self._jsonKey = {}              # 行 -> 最後に読んだ JSON の文字列 (acts / dirs のキャッシュ)
+		self._jsonVal = {}
+		self._inited = False            # Init が終わるまで、パラメータ / 表の変更は無視する
+		self._pending = set()           # 次のフレームでまとめて同期するもの ('cams' / 'groups')
+		self.acts = []                  # カメラごとの最後に切り替わった時刻
+		self.dirs = []                  # カメラごとの往復の向き (今は常に +1)
+		# インパクトの状態: start / dur / dir / peak (ピークでの Update を済ませた (または不要) か) /
+		#   base = 確定済みの回転 (度) / add = 今のインパクトで足す回転 / attack / イージング (起こした瞬間の値)
+		self.impact = {'start': 0.0, 'dur': 0.0, 'dir': 1.0, 'peak': True, 'base': 0.0, 'add': 0.0, 'attack': 0.25,
+					   'aease': 'smooth', 'rease': 'expo_out', 'sease': 'smooth',
+					   'rstart': 0.0, 'rdur': 0.0, 'rfrom': 0.0, 'rsease': 'smooth'}
+		#   rstart / rdur / rfrom / rsease = 回転のリセット (Impreset) の開始時刻 / 長さ / 開始時の回転 / イージング
+		self._alt = 1.0                 # Impspindir = alternate 用の次の向き
+		self._prevFwd = None            # 前フレームの出力の視線 (viewspeed 用。3D)
+		self._prevFwdT = 0.0
+		self._lastView = 0.0
+		self._prevPos = None            # 前フレームの出力の位置 (speed 用)
+		self._prevPosT = 0.0
+		self._lastSpeed = 0.0
+		self._eventFrame = -1           # _frameEvents を最後に実行した absTime.frame
+		# 初期化は少し遅らせる (拡張の初期化中にオペレーターを作らない)
+		runLater("op(args[0]).ext.%s.Init()" % self.EXT_NAME, ownerComp.path, frames=5)
+
+	@staticmethod
+	def _newState():
+		return {'cur': 0, 'prev': 0, 'start': 0.0, 'time': 0.0, 'ease': 'smooth', 'snap': None}
+
+	@property
+	def is3d(self):
+		return self.T == '3d'
+
+	def _log(self, *msg):
+		print('[%s]' % self.TITLE, *msg)
+
+	def _warnOnce(self, key, msg):
+		if key not in self._warned:
+			self._warned.add(key)
+			self._log(msg)
+
+	def _errOnce(self, key, msg):
+		if key not in self._errSeen:
+			self._errSeen.add(key)
+			self._log(msg)
+
+	# ------------------------------------------------------------------
+	# パラメータの読み書き
+	# ------------------------------------------------------------------
+	def _par(self, name):
+		return getattr(self.ownerComp.par, name, None)
+
+	def _val(self, name, default=None):
+		p = self._par(name)
+		if p is None:
+			return default
+		try:
+			return p.eval()
+		except Exception:
+			return default
+
+	def _seqCount(self, name):
+		try:
+			return int(getattr(self.ownerComp.seq, name).numBlocks)
+		except Exception:
+			p = self._par(name)
+			try:
+				return int(p.eval()) if p is not None else 0
+			except Exception:
+				return 0
+
+	def _camPar(self, i, base):
+		"""Sequence Cam のブロック i (0 始まり) のパラメータ 'Cam<i><base>'。無ければ seq.Cam.blocks[i].par.<Base>"""
+		p = self._par('%s%d%s' % (CAM_SEQ, i, base))
+		if p is None:
+			try:
+				p = getattr(getattr(self.ownerComp.seq, CAM_SEQ).blocks[i].par, base.capitalize(), None)
+			except Exception:
+				p = None
+		return p
+
+	def _cp(self, i, base, default=None):
+		p = self._camPar(i, base)
+		if p is None:
+			return default
+		try:
+			return p.eval()
+		except Exception:
+			return default
+
+	def _camCount(self):
+		return self._seqCount(CAM_SEQ)
+
+	def _camGroup(self, i):
+		g = str(self._cp(i, 'group', NONE))
+		return '' if g == NONE else g
+
+	def _camName(self, k):
+		"""カメラ COMP の名前 (k = 1 始まり)"""
+		return 'cam%s_%d' % (self.T, k)
+
+	def _outCamName(self):
+		return 'cam_out_' + self.T
+
+	# ------------------------------------------------------------------
+	# 初期化 / 再同期
+	# ------------------------------------------------------------------
+	def Init(self):
+		"""カメラ・グループ・メニューを現在のパラメータに合わせ、最初のカメラを選ぶ (ブレンドなし)"""
+		self._inited = True
+		self._ensureOutputCam()
+		self._syncGroups(initial=True)
+		self._syncCams(initial=True)
+		self._mirrorIndex()
+		self._applyTargetEnable()
+		self._writeState()
+		self._log('初期化: カメラ %d 台 / グループ %d 個' % (self._camCount(), len(self.groupNames)))
+
+	def SyncAll(self):
+		"""グループとカメラを現在のパラメータに合わせ直す (今のカメラは変えない)"""
+		if not self._inited:
+			self.Init()
+			return
+		self._camSig = None
+		self._ensureOutputCam()
+		self._syncGroups()
+		self._syncCams()
+		self._applyTargetEnable()
+
+	# ------------------------------------------------------------------
+	# Parameter Execute DAT / DAT Execute DAT から呼ばれる
+	# ------------------------------------------------------------------
+	def OnParChange(self, par):
+		if not self._inited:
+			return
+		name = par.name
+		if _RE_CAM_PAR.match(name):
+			self._requestSync('cams')
+		elif _RE_GROUP_PAR.match(name):
+			self._requestSync('groups')
+		elif name == 'Swgroup':
+			self._writeState()
+		elif name == 'Swindex':
+			self._onIndex()
+
+	def OnPulse(self, par):
+		if not self._inited and par.name != 'Rebuildcams':
+			return
+		name = par.name
+		if name == 'Swupdate':
+			self.Update()
+		elif name == 'Impact':
+			self.StartImpact()
+		elif name == 'Impreset':
+			self.ResetSpin()
+		elif name == 'Reorderswap':
+			self.SwapCams()
+		elif name == 'Rebuildcams':
+			self.SyncAll()
+		elif name == 'Checkrotation':
+			self.CheckRotation()
+		elif name == 'Jsonexport':
+			self._presetCall(self.ExportJson)
+		elif name == 'Jsonimport':
+			self._presetCall(self.ImportJson)
+
+	def OnCamTable(self):
+		"""Parameter DAT cam_pars の DAT Execute (onTableChange) から呼ばれる (Cam のブロックの増減)"""
+		if self._inited:
+			self._requestSync('cams')
+
+	def OnGroupTable(self):
+		"""Parameter DAT grp_pars の DAT Execute (onTableChange) から呼ばれる (Grp のブロックの増減)"""
+		if self._inited:
+			self._requestSync('groups')
+
+	def _later(self, method, *args):
+		"""この拡張のメソッドを次のフレームに実行する (cook の中で DAT / パラメータを書き換えないため)"""
+		runLater("op(args[0]).ext.%s.%s(*args[1:])" % (self.EXT_NAME, method), self.ownerComp.path, *args)
+
+	def _requestSync(self, what):
+		"""カメラ / グループの同期を次のフレームに回す (what = 'cams' / 'groups')。
+		   Sequence のブロックを消している最中 (コールバックの中) にカメラ COMP を消すと TD が落ちることがあるので、
+		   COMP の作成・削除は必ずコールバックの外で行う。同じフレームの複数の通知は 1 回にまとめる"""
+		if not self._pending:
+			runLater("op(args[0]).ext.%s.FlushSync()" % self.EXT_NAME, self.ownerComp.path, frames=1)
+		self._pending.add(what)
+
+	def FlushSync(self):
+		todo, self._pending = self._pending, set()
+		if not self._inited:
+			return
+		if 'groups' in todo:
+			self._syncGroups()
+		if 'cams' in todo:
+			self._syncCams()
+			self._applyTargetEnable()
+		self._refreshSwapMenus()                 # 名前 / グループ / モーションの変更は _syncCams が早く抜けても反映する
+
+	def _applyTargetEnable(self):
+		"""3D: Target に合わせて Look At と Focus OP の enable を設定する (違うときだけ代入)"""
+		if not self.is3d:
+			return
+		try:
+			for i in range(self._camCount()):
+				useFocus = str(self._cp(i, 'target', 'lookat')) == 'focusop'
+				for base, want in (('lookatx', not useFocus), ('lookaty', not useFocus), ('lookatz', not useFocus),
+								   ('focusop', useFocus)):
+					p = self._camPar(i, base)
+					if p is not None and bool(p.enable) != want:
+						p.enable = want
+		except Exception as e:
+			self._errOnce('targetenable', 'Target の enable を設定できません (以降は表示しません): %r' % e)
+
+	def _presetCall(self, fn):
+		"""Export / Import JSON を実行し、結果をポップアップと Textport に出す (失敗しても理由をポップアップで出す)"""
+		try:
+			msg = fn()
+		except Exception as e:
+			self._log('preset failed:', e)
+			self._popup('Preset の処理に失敗しました。\n\n%s' % e)
+			return
+		if msg:
+			self._popup(msg)
+
+	def _popup(self, msg):
+		try:
+			ui.messageBox(self.TITLE, msg)
+		except Exception as e:
+			self._log('ポップアップを出せません:', repr(e))
+
+	# ------------------------------------------------------------------
+	# グループ (メニューの項目: NONE + グループ名。個数が同じときの名前の変更は添字で対応させる)
+	# ------------------------------------------------------------------
+	@staticmethod
+	def _unique(names):
+		out = []
+		for n in names:
+			if n not in out:
+				out.append(n)
+		return out
+
+	def _groupMenu(self):
+		g = self._unique(self.groupNames)
+		return [NONE] + g, ['(none)'] + g
+
+	@staticmethod
+	def _setMenu(p, names, labels, value):
+		"""メニューの項目を差し替えて値を value (項目に無ければ先頭) にする。変えたら True"""
+		if value not in names:
+			value = names[0]
+		same = list(p.menuNames) == list(names) and list(p.menuLabels) == list(labels)
+		if same and p.eval() == value:
+			return False
+		if not same:
+			p.menuNames = names
+			p.menuLabels = labels
+		p.val = value
+		return True
+
+	def _groupLabelPar(self, i):
+		return self._par('%s%dlabel' % (GRP_SEQ, i))
+
+	def _readGroupNames(self):
+		raw = []
+		for i in range(self._seqCount(GRP_SEQ)):
+			p = self._groupLabelPar(i)
+			raw.append(str(p.eval()) if p is not None else '')
+		# 空の名前には Group<番号> を付ける (ブロックを足した直後など)
+		used = {x for x in raw if x.strip()}
+		for i, nm in enumerate(raw):
+			if nm.strip():
+				continue
+			k = i + 1
+			while 'Group%d' % k in used:
+				k += 1
+			auto = 'Group%d' % k
+			used.add(auto)
+			raw[i] = auto
+			p = self._groupLabelPar(i)
+			if p is not None:
+				p.val = auto
+		return raw
+
+	def _syncGroups(self, initial=False):
+		"""グループ名の一覧を読み直し、カメラの Group と Swgroup のメニューを合わせる"""
+		new = self._readGroupNames()
+		old = self.groupNames
+		if not initial and new == old:
+			return
+		if len(set(new)) != len(new):
+			self._warnOnce('dupgroup:' + '|'.join(new), 'グループ名が重複しています (最初のものだけが使われます): %s' % ', '.join(new))
+		renames = {}
+		if not initial and len(old) == len(new):
+			renames = {o: n for o, n in zip(old, new) if o != n and o}
+		valid = set(new)
+
+		def remap(v):
+			v = renames.get(v, v)
+			return v if v in valid else NONE
+
+		self.groupNames = new
+		names, labels = self._groupMenu()
+		items = []                     # 先に今の値を全部読んでからメニューを差し替える
+		for i in range(self._camCount()):
+			p = self._camPar(i, 'group')
+			if p is not None:
+				items.append((p, remap(str(p.eval()))))
+		p = self._par('Swgroup')
+		if p is not None:
+			items.append((p, remap(str(p.eval()))))
+		for p, v in items:
+			self._setMenu(p, names, labels, v)
+		if renames:
+			self._log('グループ名の変更を反映しました: %s' % ', '.join('%s -> %s' % kv for kv in renames.items()))
+		self._writeState()
+
+	def _applyCamGroupMenus(self):
+		"""カメラのブロックの Group メニューを今のグループ名の一覧に合わせる (増えたブロックの修復)"""
+		names, labels = self._groupMenu()
+		for i in range(self._camCount()):
+			p = self._camPar(i, 'group')
+			if p is not None:
+				v = str(p.eval())
+				self._setMenu(p, names, labels, v if v in names else NONE)
+
+	def _applyAllGroupMenus(self):
+		self._applyCamGroupMenus()
+		names, labels = self._groupMenu()
+		p = self._par('Swgroup')
+		if p is not None:
+			v = str(p.eval())
+			self._setMenu(p, names, labels, v if v in names else NONE)
+
+	def _activeGroup(self):
+		g = str(self._val('Swgroup', NONE))
+		return '' if g == NONE else g
+
+	def _groupNumber(self):
+		"""Active Group の番号 (1 始まり。無ければ 0)"""
+		g = self._activeGroup()
+		return self.groupNames.index(g) + 1 if g in self.groupNames else 0
+
+	# ------------------------------------------------------------------
+	# カメラの生成と削除
+	# ------------------------------------------------------------------
+	def _ensureOutputCam(self):
+		name = self._outCamName()
+		cam = self.ownerComp.op(name)
+		if cam is None:
+			cam = self.ownerComp.create(cameraCOMP, name)
+			self._placeNode(cam, CAM_COL_X, CAM_TOP_Y)
+		self._configCam(cam, 0, 'outs')
+
+	def _placeNode(self, o, x, y):
+		"""新しく作ったノード o を (x, y) に置く。重なるときは空くまで下へずらす"""
+		others = [c for c in self.ownerComp.children if c is not o]
+		w = getattr(o, 'nodeWidth', 160) or 160
+		h = getattr(o, 'nodeHeight', 120) or 120
+		for _ in range(500):
+			hit = False
+			for c in others:
+				cw = getattr(c, 'nodeWidth', 160) or 160
+				ch = getattr(c, 'nodeHeight', 120) or 120
+				if x < c.nodeX + cw + CAM_GAP and c.nodeX < x + w + CAM_GAP and \
+				   y < c.nodeY + ch + CAM_GAP and c.nodeY < y + h + CAM_GAP:
+					hit = True
+					break
+			if not hit:
+				break
+			y -= CAM_ROW_H
+		o.nodeX = x
+		o.nodeY = y
+
+	def _configCam(self, cam, idx, chop):
+		"""カメラの位置・回転・fov・orthowidth を CHOP (chop = 'outs' / 'cams') の式にする (idx = サンプル番号)"""
+		ortho = not self.is3d
+		par = cam.par
+		for pname, ch in CAM_EXPR_MAP:
+			p = getattr(par, pname, None)
+			if p is None:
+				self._warnOnce('nopar:' + pname, 'Camera COMP にパラメータ %s が見つかりません' % pname)
+				continue
+			e = "parent().op('%s')['%s'][%d]" % (chop, ch, idx)
+			if p.mode != ParMode.EXPRESSION or p.expr != e:
+				p.expr = e
+				p.mode = ParMode.EXPRESSION
+		p = getattr(par, 'rord', None)
+		if p is not None:
+			if ROT_ORDER in list(p.menuNames):
+				if p.eval() != ROT_ORDER:
+					p.val = ROT_ORDER
+			else:
+				self._warnOnce('rord', 'rord のメニューに %s がありません: %s' % (ROT_ORDER, list(p.menuNames)))
+		p = getattr(par, 'projection', None)
+		if p is not None:
+			names = list(p.menuNames)
+			want = [n for n in (('ortho', 'orthographic') if ortho else ('perspective',)) if n in names]
+			if not want:
+				key = 'ortho' if ortho else 'persp'
+				want = [n for n in names if key in n.lower()]
+			if want:
+				if p.eval() != want[0]:
+					p.val = want[0]
+			else:
+				self._warnOnce('proj', 'projection のメニューに投影法が見つかりません: %s' % names)
+
+	def _syncCams(self, initial=False):
+		"""Sequence Cam のブロックの数・名前に合わせて cam<T>_<n> を作る / 消す。今のカメラが消えたら付け替える"""
+		n = self._camCount()
+		names = [str(self._cp(i, 'name', '')) for i in range(n)]
+		sig = tuple(names)
+		extra = []
+		for c in self.ownerComp.children:
+			m = _RE_CAM_NAME.match(c.name)
+			if m and m.group(1) == self.T and int(m.group(2)) > n:
+				extra.append(c)
+		missing = [k for k in range(1, n + 1) if self.ownerComp.op(self._camName(k)) is None]
+		if not initial and sig == self._camSig and not extra and not missing:
+			return
+		for c in extra:
+			c.destroy()
+		for k in range(1, n + 1):
+			cname = self._camName(k)
+			cam = self.ownerComp.op(cname)
+			if cam is None:
+				cam = self.ownerComp.create(cameraCOMP, cname)
+				self._placeNode(cam, CAM_COL_X, CAM_TOP_Y - CAM_ROW_H * k)
+			self._configCam(cam, k - 1, 'cams')
+			cam.comment = names[k - 1]
+		self._camSig = sig
+		self._applyCamGroupMenus()
+		now = absTime.seconds
+		st = self.state
+		if initial:
+			self.acts = [now] * n
+			self.dirs = [1.0] * n
+		else:
+			self._fitActs(n, now)
+		if initial:
+			st.update(cur=1 if n >= 1 else 0, prev=0, start=now, time=0.0, snap=None)
+		elif st['cur'] and not 1 <= st['cur'] <= n:
+			c = self._candidates()
+			lost = st['cur']
+			st.update(cur=c[0] if c else 0, prev=0, start=now, time=0.0, snap=None)
+			self._log('カメラ %d が無くなったので %s にしました' % (lost, st['cur'] or '(なし)'))
+		elif st['cur'] == 0:
+			c = self._candidates()
+			if c:
+				st.update(cur=c[0], prev=0, start=now, time=0.0, snap=None)
+		if st['prev'] and not 1 <= st['prev'] <= n:
+			st['prev'] = 0
+			st['snap'] = None
+		self._mirrorIndex()
+		self._writeState()
+
+	# ------------------------------------------------------------------
+	# スイッチ
+	# ------------------------------------------------------------------
+	def _candidates(self):
+		"""Active Group に入っているカメラ (番号 = 1 始まり、ブロックの順)"""
+		g = self._activeGroup()
+		if not g:
+			return []
+		return [i + 1 for i in range(self._camCount()) if self._camGroup(i) == g]
+
+	def Update(self, blendTime=None, ease=None):
+		"""Order に従って次のカメラへ切り替える (blendTime / ease を渡すと Switch の設定の代わりに使う)"""
+		cands = self._candidates()
+		if not cands:
+			self._warnOnce('nocand:' + self._activeGroup(),
+						   'Active Group「%s」に入っているカメラがありません (Update は何もしません)' % (self._activeGroup() or '(none)'))
+			return
+		cur = self.state['cur']
+		order = str(self._val('Sworder', 'asc'))
+		if order == 'desc':
+			before = [c for c in cands if c < cur]
+			new = before[-1] if before else cands[-1]
+		elif order == 'random':
+			pool = [c for c in cands if c != cur]
+			new = random.choice(pool) if pool else cur
+		else:
+			after = [c for c in cands if c > cur]
+			new = after[0] if after else cands[0]
+		self.Switch(new, blendTime, ease)
+
+	def _fitActs(self, n, now):
+		a, d = self.acts, self.dirs
+		while len(a) < n:
+			a.append(now)
+		while len(d) < n:
+			d.append(1.0)
+		del a[n:]
+		del d[n:]
+
+	def _onIndex(self):
+		"""Swindex (0 始まり) が変わったとき。内部のカメラ番号 cur は 1 始まり"""
+		v = self._val('Swindex', 0)
+		try:
+			v = int(v) + 1
+		except Exception:
+			return
+		if v == self.state['cur']:
+			return
+		if 1 <= v <= self._camCount():
+			self.Switch(v)
+		else:
+			self._log('Index %d は無視しました (そのブロックのカメラがありません)' % (v - 1))
+			self._mirrorIndex()
+
+	def _mirrorIndex(self):
+		"""Swindex を今のカメラのブロック番号に合わせる (同じ番号をもう一度指定しても戻れるように)"""
+		p = self._par('Swindex')
+		if p is None:
+			return
+		want = max(0, self.state['cur'] - 1)
+		try:
+			if p.mode == ParMode.CONSTANT and int(p.eval()) != want:
+				p.val = want
+		except Exception:
+			pass
+
+	def Switch(self, new, blendTime=None, ease=None, dirSign=None):
+		"""カメラを new (カメラ番号) に切り替える。ブレンドの途中なら、その時点の見え方からブレンドする"""
+		st = self.state
+		if new == st['cur']:
+			return
+		now = absTime.seconds
+		if blendTime is None:
+			blendTime = float(self._val('Swblendtime', 1.0))
+		if ease is None:
+			ease = str(self._val('Swblendease', 'smooth'))
+		blendTime = max(0.0, blendTime)
+		running = st['cur'] != 0 and st['time'] > 0.0 and (now - st['start']) < st['time']
+		snap = self._captureOut() if running else None
+		st['prev'] = st['cur']
+		st['cur'] = new
+		st['start'] = now
+		st['time'] = blendTime
+		st['ease'] = ease if ease in EASES else 'smooth'
+		st['snap'] = snap
+		self._fitActs(self._camCount(), now)
+		if 1 <= new <= len(self.acts):
+			self.acts[new - 1] = now
+			self.dirs[new - 1] = 1.0 if dirSign is None else float(dirSign)
+		self._mirrorIndex()
+		self._writeState()
+
+	def _captureOut(self):
+		"""今のブレンド結果 (インパクトを掛ける前) を dict で返す。取れなければ None"""
+		try:
+			o = self._blendOut(absTime.seconds, self.ownerComp.op('cams'))
+			if o is not None:
+				return {k: float(o[k]) for k in BLEND_KEYS}
+		except Exception as e:
+			self._errOnce('capture', 'ブレンド結果を取れません (outs の値を使います): %r' % e)
+		outs = self.ownerComp.op('outs')
+		if outs is None or outs.numSamples < 1:
+			return None
+		d = {}
+		for k in BLEND_KEYS:
+			ch = outs[k]
+			if ch is None:
+				return None
+			d[k] = float(ch[0])
+		return d
+
+	# ------------------------------------------------------------------
+	# 状態 (rig_state) の書き込みと読み込み
+	# ------------------------------------------------------------------
+	def _writeState(self):
+		dat = self.ownerComp.op('rig_state')
+		if dat is None:
+			return
+		st = self.state
+		rows = [['key', 'value']]
+		for key in STATE_ROWS:
+			if key == 'snap':
+				v = json.dumps(st['snap']) if st['snap'] else ''
+			elif key == 'group':
+				v = self._groupNumber()
+			elif key == 'count':
+				v = self._camCount()
+			elif key == 'acts':
+				v = json.dumps(self.acts)
+			elif key == 'dirs':
+				v = json.dumps(self.dirs)
+			else:
+				v = st[key]
+			rows.append([key, str(v)])
+		dat.clear()
+		for r in rows:
+			dat.appendRow(r)
+		self._refreshSwapMenus()
+
+	def _swapItems(self):
+		"""Swap A / B のメニューの (項目名, ラベル)。Active Group に入っているカメラ。項目名 = ブロック番号 (0 始まり)、
+		   ラベル = 'ブロック番号: カメラ名 (モーション)'。カメラが無ければ NONE (ラベル (none)) だけ"""
+		g = self._activeGroup()
+		labels = dict(MOTIONS_3D + MOTIONS_2D)
+		names, labs = [], []
+		if g:
+			for i in range(self._camCount()):
+				if self._camGroup(i) != g:
+					continue
+				motion = str(self._cp(i, 'motion', ''))
+				names.append(str(i))
+				labs.append('%d: %s (%s)' % (i, self._cp(i, 'name', ''), labels.get(motion, motion)))
+		return (names, labs) if names else ([NONE], ['(none)'])
+
+	def _refreshSwapMenus(self):
+		"""Swap A / B (Reordera / Reorderb) のメニューを今の Active Group のカメラに合わせる (変わったときだけ書く)。
+		   値は、新しい一覧にあればそのまま、なければ A = 1 つ目 / B = 2 つ目 (無ければ 1 つ目)"""
+		try:
+			names, labs = self._swapItems()
+			for pname, k in (('Reordera', 0), ('Reorderb', 1)):
+				p = self._par(pname)
+				if p is None or not p.isMenu:
+					continue
+				v = str(p.eval())
+				self._setMenu(p, names, labs, v if v in names else names[min(k, len(names) - 1)])
+		except Exception as e:
+			self._errOnce('swapmenu', 'Swap A / B のメニューを更新できません (以降は表示しません): %r' % e)
+
+	def _readState(self):
+		"""rig_state から状態を読む (毎フレーム呼ばれる)。読めなければ空の状態"""
+		dat = self.ownerComp.op('rig_state')
+		out = {'cur': 0, 'prev': 0, 'start': 0.0, 'time': 0.0, 'ease': 'smooth', 'snap': None, 'group': 0, 'count': 0,
+			   'acts': [], 'dirs': []}
+		if dat is None or dat.numRows <= len(STATE_ROWS):
+			return out
+		try:
+			def cell(key):
+				return dat[STATE_ROW[key], 1].val
+			out['cur'] = int(float(cell('cur')))
+			out['prev'] = int(float(cell('prev')))
+			out['start'] = float(cell('start'))
+			out['time'] = float(cell('time'))
+			out['ease'] = cell('ease')
+			out['group'] = int(float(cell('group')))
+			out['count'] = int(float(cell('count')))
+			s = cell('snap')
+			if s:
+				if self._snapKey != s:
+					self._snapKey = s
+					self._snapVal = json.loads(s)
+				out['snap'] = self._snapVal
+			for key in ('acts', 'dirs'):
+				s = cell(key)
+				if s:
+					if self._jsonKey.get(key) != s:
+						self._jsonKey[key] = s
+						self._jsonVal[key] = json.loads(s)
+					out[key] = self._jsonVal[key]
+		except Exception as e:
+			self._errOnce('readstate', 'rig_state を読めません: %r' % e)
+		return out
+
+	# ------------------------------------------------------------------
+	# 毎フレームの計算 (Script CHOP の onCook から呼ばれる)
+	# ------------------------------------------------------------------
+	def _target(self, i, motion=''):
+		"""3D カメラ i の注視点。Target = focusop で Focus OP の中心が取れればそれ、そうでなければ Look At。
+		   Fly-through は常に Look At"""
+		o = None
+		if motion != '3d_flythrough' and str(self._cp(i, 'target', 'lookat')) == 'focusop':
+			o = self._cp(i, 'focusop', None)
+		if o is not None:
+			c = self._opCenter(o)
+			if c is not None:
+				return c
+		return (float(self._cp(i, 'lookatx', 0.0)), float(self._cp(i, 'lookaty', 0.0)), float(self._cp(i, 'lookatz', 0.0)))
+
+	@staticmethod
+	def _xform(m, p):
+		r = m * tdu.Position(p[0], p[1], p[2])
+		return (float(r.x), float(r.y), float(r.z))
+
+	def _opCenter(self, o):
+		"""OP の中心 (ワールド座標)。SOP / POP / Geometry COMP。それ以外は None (Look At を使う)"""
+		try:
+			fam = o.family
+			if fam in ('SOP', 'POP'):
+				c = o.center
+				p = (float(c[0]), float(c[1]), float(c[2]))
+				m = getattr(o.parent(), 'worldTransform', None)
+				return self._xform(m, p) if m is not None else p
+			if fam == 'COMP':
+				m = o.worldTransform
+				inner = getattr(o, 'renderOP', None) or getattr(o, 'displayOP', None)
+				if inner is not None and hasattr(inner, 'center'):
+					c = inner.center
+					return self._xform(m, (float(c[0]), float(c[1]), float(c[2])))
+				return self._xform(m, (0.0, 0.0, 0.0))
+		except Exception as e:
+			self._warnOnce('focusexc:' + o.path, 'Focus OP %s の中心を取れません (Look At を使います): %r' % (o.path, e))
+			return None
+		self._warnOnce('focusfam:' + o.path, 'Focus OP %s (%s) は未対応です (SOP / POP / Geometry COMP のみ)。Look At を使います' % (o.path, o.family))
+		return None
+
+	def _cam3dArgs(self, i):
+		"""3D カメラ i の solve3d の引数 (t / tau / dirSign 以外)"""
+		motion = str(self._cp(i, 'motion', ''))
+		return dict(motion=motion,
+					speed=float(self._cp(i, 'motionspeed', 0.1)),
+					amt=float(self._cp(i, 'motionamount', 1.0)),
+					dist=float(self._cp(i, 'distance', 10.0)),
+					fov=float(self._cp(i, 'fov', 45.0)),
+					rot=float(self._cp(i, 'rotstrength', 0.0)),
+					tgt=self._target(i, motion),
+					shake=bool(self._cp(i, 'shake', False)),
+					shakeAmt=float(self._cp(i, 'shakeamount', 0.5)),
+					axis=axisVec(self._cp(i, 'orbitaxis', 'y')),
+					orbitSpeed=float(self._cp(i, 'orbitspeed', 0.0)),
+					rollSpeed=float(self._cp(i, 'rollspeed', 0.0)),
+					shakeSpeed=float(self._cp(i, 'shakespeed', 1.0)),
+					axisOffset=float(self._cp(i, 'axisoffset', 2.5)),
+					theta=float(self._cp(i, 'theta', 0.0)),
+					phi=float(self._cp(i, 'phi', 15.0)))
+
+	def _computeCam(self, i, now, acts=None, dirs=None):
+		"""ブロック i の cams の 1 サンプル分 (CAM_CHANS の dict)"""
+		tau = 0.0
+		if acts and i < len(acts):
+			tau = max(0.0, now - float(acts[i]))
+		dirSign = float(dirs[i]) if dirs and i < len(dirs) else 1.0
+		if self.is3d:
+			kw = self._cam3dArgs(i)
+			aperture = float(self._cp(i, 'aperture', 0.0))
+			dof = 1.0 if self._cp(i, 'dof', False) else 0.0
+			pos, tg, fv, roll = solve3d(t=now, tau=tau, dirSign=dirSign, **kw)
+			ortho = max(kw['dist'], 1e-6)
+			focus = math.sqrt(sum((pos[k] - tg[k]) ** 2 for k in range(3)))
+		else:
+			x, y, w, rz = solve2d(str(self._cp(i, 'motion', '')), now,
+								  float(self._cp(i, 'motionspeed', 0.1)), float(self._cp(i, 'motionamount', 1.0)),
+								  float(self._cp(i, 'distance', 2.0)), float(self._cp(i, 'rotstrength', 0.0)),
+								  tau, float(self._cp(i, 'rollspeed', 0.0)))
+			pos, tg, fv, roll = [x, y, CAM2D_Z], [x, y, 0.0], 45.0, rz
+			ortho = w
+			focus = CAM2D_Z
+			aperture, dof = 0.0, 0.0
+		rx, ry, rzv = lookAngles(pos, tg, roll)
+		return {'tx': pos[0], 'ty': pos[1], 'tz': pos[2], 'rx': rx, 'ry': ry, 'rz': rzv,
+				'fov': fv, 'ortho': ortho, 'tgtx': tg[0], 'tgty': tg[1], 'tgtz': tg[2], 'roll': rzv,
+				'focus': focus, 'aperture': aperture, 'dof': dof, 'valid': 1.0}
+
+	def CookCams(self, scriptOp):
+		"""Script CHOP「cams」: カメラ 1 台 = 1 サンプル"""
+		now = absTime.seconds
+		n = self._camCount()
+		st = self._readState()
+		rows = []
+		for i in range(n):
+			try:
+				rows.append(self._computeCam(i, now, st['acts'], st['dirs']))
+			except Exception as e:
+				self._errOnce('cam%d' % i, 'カメラ %d の計算に失敗しました (以降は表示しません): %r' % (i + 1, e))
+				d = defaultOut()
+				d.update(valid=0.0)
+				rows.append(d)
+		scriptOp.clear()
+		size = max(1, n)
+		scriptOp.numSamples = size
+		dflt = defaultOut()
+		for name in CAM_CHANS:
+			ch = scriptOp.appendChan(name)
+			for k in range(size):
+				if k < n:
+					ch[k] = rows[k][name]
+				else:
+					ch[k] = 0.0 if name == 'valid' else dflt.get(name, 0.0)
+
+	def _camFromCams(self, cams, k):
+		"""cams のカメラ k (1 始まり) の値。無い / valid でなければ None"""
+		if cams is None or k < 1 or k > cams.numSamples:
+			return None
+		d = {}
+		for name in CAM_CHANS:
+			ch = cams[name]
+			if ch is None:
+				return None
+			d[name] = float(ch[k - 1])
+		if d['valid'] < 0.5:
+			return None
+		return d
+
+	def _blendOut(self, now, cams, st=None):
+		"""ブレンド後の出力 (インパクトを掛ける前)。cur のカメラが無ければ None"""
+		if st is None:
+			st = self._readState()
+		to = self._camFromCams(cams, st['cur'])
+		if to is None:
+			return None
+		x = blendProgress(st, now)
+		if x < 1.0:
+			frm = st['snap'] if st['snap'] else self._camFromCams(cams, st['prev'])
+			if frm is not None:
+				return finishOut(blendCams(frm, to, _ease(st['ease'], x)))
+		return {k: to[k] for k in OUT_CHANS}
+
+	def _outFor(self, now, cams):
+		"""ブレンドしたあとにインパクトを掛ける"""
+		o = self._blendOut(now, cams)
+		if o is None:
+			return defaultOut()
+		env = self._impactEnv(now)
+		spin = self._impactSpin(now)
+		if env > 0.0 or spin != 0.0:
+			k = impactZoom(float(self._val('Impzoom', 0.0)), env)
+			o = impactOut3d(o, k, spin) if self.is3d else impactOut2d(o, k, spin)
+		return o
+
+	def CookOuts(self, scriptOp):
+		"""Script CHOP「outs」: 1 サンプル (ブレンド + インパクト後)"""
+		now = absTime.seconds
+		self._tickEvents(now)
+		try:
+			row = self._outFor(now, self.ownerComp.op('cams'))
+		except Exception as e:
+			self._errOnce('outs', 'outs の計算に失敗しました (以降は表示しません): %r' % e)
+			row = defaultOut()
+		scriptOp.clear()
+		scriptOp.numSamples = 1
+		for name in OUT_CHANS:
+			scriptOp.appendChan(name)[0] = row[name]
+
+	def CookState(self, scriptOp):
+		"""Script CHOP「state」: out2 に出す状態 (1 サンプル)"""
+		now = absTime.seconds
+		self._tickEvents(now)
+		st = self._readState()
+		vals = {'cam': st['cur'] - 1, 'prev': st['prev'] - 1, 'blend': blendProgress(st, now),
+				'group': st['group'], 'count': st['count'], 'impact': self._impactEnv(now)}
+		try:
+			vals.update(self._posInfo(now))
+		except Exception as e:
+			self._errOnce('posinfo', '位置 / 向き / 速さの計算に失敗しました (以降は表示しません): %r' % e)
+			vals.update(tx=0.0, ty=0.0, tz=0.0, theta=0.0, phi=0.0, speed=0.0)
+		if self.is3d:
+			try:
+				vals['viewspeed'] = self._viewSpeed(now)
+			except Exception as e:
+				self._errOnce('viewspeed', 'viewspeed の計算に失敗しました (以降は表示しません): %r' % e)
+				vals['viewspeed'] = 0.0
+		scriptOp.clear()
+		scriptOp.numSamples = 1
+		for base, name in zip(STATE_BASE + (('viewspeed',) if self.is3d else ()), stateChans(self.T)):
+			scriptOp.appendChan(name)[0] = float(vals[base])
+
+	def _posInfo(self, now):
+		"""出力 (outs) のカメラの位置・注視点から見た向き (theta / phi)・位置の速さ (前フレームとの差分。同じ時刻なら前回の値)"""
+		outs = self.ownerComp.op('outs')
+		if outs is None or outs.numSamples < 1:
+			return dict(tx=0.0, ty=0.0, tz=0.0, theta=0.0, phi=0.0, speed=self._lastSpeed)
+		v = {k: float(outs[k][0]) for k in ('tx', 'ty', 'tz', 'tgtx', 'tgty', 'tgtz')}
+		pos = (v['tx'], v['ty'], v['tz'])
+		theta, phi = viewAngles(pos, (v['tgtx'], v['tgty'], v['tgtz']))
+		if self._prevPos is None:
+			self._prevPos, self._prevPosT = pos, now
+		else:
+			dt = now - self._prevPosT
+			if dt > 1e-9:
+				self._lastSpeed = math.sqrt(sum((a - b) ** 2 for a, b in zip(pos, self._prevPos))) / dt
+				self._prevPos, self._prevPosT = pos, now
+		return dict(tx=pos[0], ty=pos[1], tz=pos[2], theta=theta, phi=phi, speed=self._lastSpeed)
+
+	# ------------------------------------------------------------------
+	# インパクト (状態は拡張のメモリ self.impact)
+	# ------------------------------------------------------------------
+	def StartImpact(self):
+		"""インパクトを今から起こす。途中なら最初からやり直す (回転は途中までの分を確定してから足すので飛ばない)"""
+		now = absTime.seconds
+		im = self.impact
+		im['base'] = self._impactSpin(now)
+		dur = max(0.01, float(self._val('Impduration', 1.0)))
+		mode = str(self._val('Impspindir', 'alternate'))
+		if mode == 'cw':
+			d = 1.0
+		elif mode == 'ccw':
+			d = -1.0
+		elif mode == 'random':
+			d = random.choice((1.0, -1.0))
+		else:
+			d = self._alt
+			self._alt = -d
+		im.update(start=now, dur=dur, dir=d, peak=not bool(self._val('Impswitchpeak', False)),
+				  add=d * float(self._val('Impspin', 60.0)), attack=float(self._val('Impattack', 0.25)),
+				  aease=str(self._val('Impattackease', 'smooth')), rease=str(self._val('Impreleaseease', 'expo_out')),
+				  sease=str(self._val('Impspinease', 'smooth')), rdur=0.0)   # リセットの途中なら、その時点の回転から続ける
+
+	def _impactX(self, now):
+		im = self.impact
+		if im['dur'] <= 0.0:
+			return 1.0
+		return (now - im['start']) / im['dur']
+
+	def _impactEnv(self, now):
+		x = self._impactX(now)
+		if x <= 0.0 or x >= 1.0:
+			return 0.0
+		im = self.impact
+		return impactEnv(x, im['attack'], im['aease'], im['rease'])
+
+	def _spinBase(self, now):
+		"""確定済みの回転 (度)。リセットの途中なら、開始時の回転から 0 へ戻る途中の値"""
+		im = self.impact
+		if im['rdur'] > 0.0:
+			x = (now - im['rstart']) / im['rdur']
+			if x < 1.0:
+				return im['rfrom'] * (1.0 - _ease(im['rsease'], x))
+			im['rdur'] = 0.0
+			im['base'] = 0.0
+		return im['base']
+
+	def _impactSpin(self, now):
+		im = self.impact
+		base = self._spinBase(now)
+		if im['dur'] <= 0.0:
+			return wrap180(base)
+		return wrap180(base + im['add'] * impactSpinProgress(self._impactX(now), im['attack'], im['sease']))
+
+	def ResetSpin(self, time=None, ease=None):
+		"""インパクトで足した回転を 0 (基準の角度) に戻す。time 秒かけて ease で戻る (0 ならすぐ)。
+		   回転は wrap180 済みなので近い向きに戻る。インパクトのズームの途中ならズームはそのまま続ける"""
+		now = absTime.seconds
+		cur = self._impactSpin(now)
+		if time is None:
+			time = float(self._val('Impresettime', 0.5))
+		if ease is None:
+			ease = str(self._val('Impresetease', 'smooth'))
+		im = self.impact
+		im.update(base=0.0, add=0.0)          # 今のインパクトの回転の続きも止める
+		if time <= 0.0 or abs(cur) < 1e-9:
+			im['rdur'] = 0.0
+		else:
+			im.update(rstart=now, rdur=float(time), rfrom=cur, rsease=ease if ease in EASES else 'smooth')
+
+	# ------------------------------------------------------------------
+	# カメラの入れ替え (Sequence Cam のブロック 2 つを入れ替える)
+	# ------------------------------------------------------------------
+	def SwapCams(self, a=None, b=None):
+		"""Sequence Cam のブロック a と b (0 始まり) を入れ替える (省略時は Reordera / Reorderb)。
+		   ブロックの値は TD の reorderBlocks でまるごと入れ替わる。今のカメラ / 直前のカメラ / ショット時間は
+		   入れ替え後の番号に付け替えるので、出力は飛ばない"""
+		n = self._camCount()
+		try:
+			a = int(self._val('Reordera', 0) if a is None else a)
+			b = int(self._val('Reorderb', 1) if b is None else b)
+		except Exception:
+			self._log('Swap: Active Group にカメラがありません')
+			return
+		if a == b or not (0 <= a < n and 0 <= b < n):
+			self._log('Swap: ブロック %d と %d は入れ替えられません (カメラは 0〜%d)' % (a, b, n - 1))
+			return
+		lo, hi = sorted((a, b))
+		try:
+			getattr(self.ownerComp.seq, CAM_SEQ).reorderBlocks(hi, lo)
+		except Exception as e:
+			self._log('Swap に失敗しました:', repr(e))
+			return
+		m = {lo + 1: hi + 1, hi + 1: lo + 1}
+		st = self.state
+		st['cur'] = m.get(st['cur'], st['cur'])
+		st['prev'] = m.get(st['prev'], st['prev'])
+		self._fitActs(n, absTime.seconds)
+		for lst in (self.acts, self.dirs):
+			lst[lo], lst[hi] = lst[hi], lst[lo]
+		self._camSig = None                    # カメラ COMP のコメント (名前) を次の同期で付け直す
+		self._requestSync('cams')
+		self._applyTargetEnable()
+		self._mirrorIndex()
+		self._writeState()
+		self._log('カメラのブロック %d と %d を入れ替えました' % (lo, hi))
+
+	def _tickEvents(self, now):
+		"""_frameEvents を 1 フレームに 1 回だけ実行する (outs と state の両方から呼ぶ)"""
+		if not self._inited:
+			return
+		f = absTime.frame
+		if f == self._eventFrame:
+			return
+		self._eventFrame = f
+		try:
+			self._frameEvents(now)
+		except Exception as e:
+			self._errOnce('events', '毎フレームのイベントの検出に失敗しました (以降は表示しません): %r' % e)
+
+	def _frameEvents(self, now):
+		"""Impswitchpeak: いちばん引いた瞬間に Update (ブレンド 0)。Update は次のフレームに回す"""
+		im = self.impact
+		if not im['peak'] and self._impactX(now) >= im['attack']:
+			im['peak'] = True
+			self._later('Update', 0.0)
+
+	def _viewSpeed(self, now):
+		"""3D の出力の視線の角速度 (度/秒)。前フレームとの差分"""
+		outs = self.ownerComp.op('outs')
+		if outs is None or outs.numSamples < 1:
+			return self._lastView
+		v = {k: float(outs[k][0]) for k in ('tx', 'ty', 'tz', 'tgtx', 'tgty', 'tgtz')}
+		f = [v['tgtx'] - v['tx'], v['tgty'] - v['ty'], v['tgtz'] - v['tz']]
+		n = math.sqrt(sum(c * c for c in f))
+		if n < 1e-9:
+			return self._lastView
+		f = [c / n for c in f]
+		if self._prevFwd is None:
+			self._prevFwd, self._prevFwdT = f, now
+			return 0.0
+		dt = now - self._prevFwdT
+		if dt <= 1e-9:
+			return self._lastView
+		dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(f, self._prevFwd))))
+		self._lastView = math.degrees(math.acos(dot)) / dt
+		self._prevFwd, self._prevFwdT = f, now
+		return self._lastView
+
+	# ------------------------------------------------------------------
+	# プリセットの JSON 書き出し / 読み込み (ページ Preset。apcmini_led と同じ形式)
+	#   {"format": "camera_rig_preset", "version": 5, "dim": "3d",
+	#    "cameras": [{基本名: 値, ...}, ...], "groups": ["Intro", ...],
+	#    "switch": {par 名: 値}, "impact": {par 名: 値}}     Pulse と Swindex は含まない
+	#   読み込みはファイルの内容での置き換え (ブロックの数もファイルに合わせる)。無い項目は変更しない。
+	#   全部の検証が通ってからパラメータを書き換える。version 4 以前 (3D / 2D が 1 つの camera_rig) は同じ次元の部分を読む
+	# ------------------------------------------------------------------
+	def _jsonPath(self, path=None):
+		if path is None:
+			path = str(self._val('Jsonfile', '') or '')
+		if not path:
+			raise ValueError('JSON File is empty')
+		if not os.path.isabs(path):
+			path = os.path.join(project.folder, path)
+		return path
+
+	@staticmethod
+	def _toJson(v):
+		if hasattr(v, 'path'):
+			return v.path
+		if isinstance(v, (bool, int, float, str)):
+			return v
+		return str(v)
+
+	def _dumpPar(self, p):
+		"""OP / 文字列系は式を含まない定数の文字列 (p.val)、それ以外は評価した値"""
+		if p.style in ('OP', 'COMP', 'TOP', 'CHOP', 'SOP', 'POP', 'DAT', 'MAT', 'Str', 'StrMenu', 'File', 'Folder', 'Python'):
+			return self._toJson(p.val if p.val is not None else '')
+		return self._toJson(p.eval())
+
+	@staticmethod
+	def _isPulse(p):
+		return bool(getattr(p, 'isPulse', False)) or p.style == 'Pulse'
+
+	def _dumpBlocks(self, seqName, n):
+		"""Sequence seqName の n ブロックの値を [{基本名: 値}, ...] にする"""
+		rx = re.compile(r'^%s(\d+)(.+)$' % seqName)
+		blocks = [{} for _ in range(n)]
+		for p in self.ownerComp.customPars:
+			m = rx.match(p.name)
+			if not m or self._isPulse(p):
+				continue
+			i = int(m.group(1))
+			if i < n:
+				blocks[i][m.group(2)] = self._dumpPar(p)
+		return blocks
+
+	def _dumpPage(self, pageName):
+		out = {}
+		for pg in self.ownerComp.customPages:
+			if pg.name != pageName:
+				continue
+			for p in pg.pars:
+				if self._isPulse(p) or p.style == 'Header' or p.name in PRESET_SKIP:
+					continue
+				out[p.name] = self._dumpPar(p)
+		return out
+
+	def ExportJson(self, path=None):
+		path = self._jsonPath(path)
+		cams = self._dumpBlocks(CAM_SEQ, self._camCount())
+		groups = [str(p.eval()) if p is not None else '' for p in
+				  (self._groupLabelPar(i) for i in range(self._seqCount(GRP_SEQ)))]
+		rows = ',\n'.join('    ' + json.dumps(row, ensure_ascii=False) for row in cams)
+		text = ('{\n'
+				'  "format": "%s",\n'
+				'  "version": %d,\n'
+				'  "dim": "%s",\n'
+				'  "cameras": [\n%s\n  ],\n'
+				'  "groups": %s,\n'
+				'  "switch": %s,\n'
+				'  "impact": %s\n'
+				'}\n') % (PRESET_FORMAT, PRESET_VERSION, self.T, rows,
+						  json.dumps(groups, ensure_ascii=False),
+						  json.dumps(self._dumpPage(SWITCH_PAGE), ensure_ascii=False),
+						  json.dumps(self._dumpPage(IMPACT_PAGE), ensure_ascii=False))
+		folder = os.path.dirname(path)
+		if folder:
+			os.makedirs(folder, exist_ok=True)
+		with open(path, 'w', encoding='utf-8') as f:
+			f.write(text)
+		self._log('exported:', path)
+		return 'JSON を書き出しました。\n\n%s' % path
+
+	def _loadPar(self, p, v):
+		"""パラメータ p に値 v を入れる。入れられなければ False"""
+		if self._isPulse(p):
+			return False
+		try:
+			if p.style in ('Menu', 'StrMenu'):
+				if p.style == 'Menu' and str(v) not in list(p.menuNames):
+					return False
+				p.val = str(v)
+			elif p.style == 'Toggle':
+				p.val = bool(v)
+			elif p.style == 'Int':
+				p.val = int(v)
+			elif p.style in ('Float', 'XYZ', 'RGBA', 'RGB', 'XY', 'WH', 'UV', 'UVW', 'XYZW'):
+				p.val = float(v)
+			else:
+				p.val = '' if v is None else str(v)
+			return True
+		except Exception:
+			return False
+
+	def ReadPreset(self, path):
+		"""ファイルを読み、version 5 の形 (cameras / groups / switch / impact) にして検証する。
+		   戻り値: (data, 古い版から読み替えたなら元の version、そうでなければ None)"""
+		with open(path, 'r', encoding='utf-8') as f:
+			data = json.load(f)
+		if not isinstance(data, dict):
+			raise ValueError('preset must be a JSON object: %s' % path)
+		ver = int(data.get('version', 0) or 0)
+		if ver > PRESET_VERSION:
+			raise ValueError('preset version %s is not supported (up to %d): %s' % (ver, PRESET_VERSION, path))
+		old = None
+		if ver < 3:
+			data = presetFromV2(data)
+			old = ver
+		elif data.get('format') != PRESET_FORMAT:
+			raise ValueError('"format" must be "%s": %s' % (PRESET_FORMAT, path))
+		if ver < 5:
+			data = presetFromV4(data, self.T)
+			old = ver
+		else:
+			dim = data.get('dim')
+			if dim != self.T:
+				raise ValueError('このファイルは %s 用です (このモジュールは %s): %s' % (dim, self.T.upper(), path))
+		cams = data.get('cameras')
+		if cams is not None and (not isinstance(cams, list) or any(not isinstance(b, dict) for b in cams)):
+			raise ValueError('"cameras" must be an array of objects: %s' % path)
+		g = data.get('groups')
+		if g is not None and (not isinstance(g, list) or any(not isinstance(x, str) for x in g)):
+			raise ValueError('"groups" must be an array of strings: %s' % path)
+		for key in ('switch', 'impact'):
+			v = data.get(key)
+			if v is not None and not isinstance(v, dict):
+				raise ValueError('"%s" must be an object: %s' % (key, path))
+		return data, old
+
+	def ImportJson(self, path=None):
+		path = self._jsonPath(path)
+		data, old = self.ReadPreset(path)     # 検証 (全部通ってから書き換える)
+		cams = data.get('cameras')
+		groups = data.get('groups')
+		# 1) ブロック数
+		for seqName, blocks in ((CAM_SEQ, cams), (GRP_SEQ, groups)):
+			if blocks is None:
+				continue
+			seq = getattr(self.ownerComp.seq, seqName, None)
+			if seq is not None and int(seq.numBlocks) != len(blocks):
+				seq.numBlocks = len(blocks)
+		# 2) Group の名前 -> メニュー (カメラの値を入れる前に、メニューの項目を新しい名前にしておく)
+		bad = 0
+		if groups is not None:
+			for i, name in enumerate(groups):
+				p = self._groupLabelPar(i)
+				if p is not None:
+					bad += 0 if self._loadPar(p, name) else 1
+			self.groupNames = self._readGroupNames()
+		self._applyAllGroupMenus()
+		# 3) カメラの値
+		for i, b in enumerate(cams or []):
+			for key, v in fixCamBlock(self.T, b).items():
+				p = self._par('%s%d%s' % (CAM_SEQ, i, key))
+				if p is None:
+					continue                      # 知らない名前 (廃止したパラメータ / 別の次元) は無視する
+				bad += 0 if self._loadPar(p, v) else 1
+		# 4) Switch / Impact
+		for key in ('switch', 'impact'):
+			for pname, v in (data.get(key) or {}).items():
+				if pname in PRESET_SKIP:
+					continue
+				p = self._par(pname)
+				if p is not None:
+					bad += 0 if self._loadPar(p, v) else 1
+		# 5) 同期は次のフレーム
+		self._applyTargetEnable()
+		if cams is not None:
+			self._requestSync('cams')
+		if groups is not None:
+			self._requestSync('groups')
+		note = '' if old is None else '\n\n(version %d のファイルから %s の部分を読み込みました)' % (old, self.T.upper())
+		self._log('imported:', path, '(cameras %s / groups %s)%s' % (
+			len(cams) if cams is not None else '-', len(groups) if groups is not None else '-',
+			' (入れられなかった値 %d 個)' % bad if bad else ''))
+		return 'JSON を読み込みました。\n\n%s%s%s' % (
+			path, note, '\n\n入れられなかった値: %d 個 (Textport を確認してください)' % bad if bad else '')
+
+	# ------------------------------------------------------------------
+	# レンダーの対象 (Render TOP の geometry / lights の式から呼ばれる)
+	# ------------------------------------------------------------------
+	def RenderOps(self, parName, default=''):
+		"""パラメータ parName (Rendergeo / Renderlights) に書かれた OP を、絶対パス (空白区切り) にして返す。
+		   書き方: 絶対パス / この COMP からの相対パス (../geo_out_3d) / この COMP と同じ階層の名前・パターン (*/geo_out_3d)。
+		   空白区切りで複数可。何も見つからなければ default (この COMP の中の OP 名) を使う"""
+		p = self._par(parName)
+		raw = ''
+		if p is not None:
+			try:
+				v = p.eval() if p.mode != ParMode.CONSTANT else p.val
+			except Exception:
+				v = p.val
+			raw = v.path if hasattr(v, 'path') else str(v or '')
+		base = self.ownerComp
+		up = base.parent()
+		out = []
+		for tok in raw.split():
+			found = base.ops(tok)
+			if not found and up is not None and not tok.startswith('/'):
+				found = up.ops(tok)
+			if not found:
+				self._warnOnce('renderop:%s:%s' % (parName, tok), '%s の %s が見つかりません (無視します)' % (parName, tok))
+			for o in found:
+				if o.path not in out:
+					out.append(o.path)
+		if not out and default:
+			o = base.op(default)
+			if o is not None:
+				out.append(o.path)
+		return ' '.join(out)
+
+	# ------------------------------------------------------------------
+	# 確認用 (3D)
+	# ------------------------------------------------------------------
+	def CheckRotation(self):
+		"""出力カメラが outs の注視点の方を向いているか確認する (Textport に結果を出す)"""
+		cam = self.ownerComp.op(self._outCamName())
+		outs = self.ownerComp.op('outs')
+		if cam is None or outs is None:
+			self._log('%s か outs がありません' % self._outCamName())
+			return
+		try:
+			m = cam.worldTransform
+			p0 = m * tdu.Position(0, 0, 0)
+			p1 = m * tdu.Position(0, 0, -1)
+			p2 = m * tdu.Position(0, 1, 0)
+			f = [float(p1.x - p0.x), float(p1.y - p0.y), float(p1.z - p0.z)]
+			u = [float(p2.x - p0.x), float(p2.y - p0.y), float(p2.z - p0.z)]
+			v = {k: float(outs[k][0]) for k in ('tx', 'ty', 'tz', 'tgtx', 'tgty', 'tgtz', 'roll')}
+		except Exception as e:
+			self._log('CheckRotation を実行できません:', repr(e))
+			return
+
+		def norm(a):
+			n = math.sqrt(sum(c * c for c in a)) or 1.0
+			return [c / n for c in a]
+
+		def dot(a, b):
+			return sum(x * y for x, y in zip(a, b))
+
+		f = norm(f)
+		u = norm(u)
+		ef = norm([v['tgtx'] - v['tx'], v['tgty'] - v['ty'], v['tgtz'] - v['tz']])
+		self._log('rord = %s (ROT_ORDER = %s)' % (cam.par.rord.eval(), ROT_ORDER))
+		print('  視線の向き: カメラの向き . 注視点の向き = %.4f (1 に近ければ正しい)' % dot(f, ef))
+		if abs(v['roll']) < 0.01:
+			eu = [0.0, 1.0, 0.0]
+			d = dot(eu, ef)
+			eu = norm([eu[k] - ef[k] * d for k in range(3)])
+			print('  上方向 (roll = 0 のとき): カメラの上 . 期待する上 = %.4f (1 に近ければ正しい)' % dot(u, eu))
+		else:
+			print('  roll が 0 ではないので上方向の確認は省略しました (今の roll = %.2f)' % v['roll'])
+		if dot(f, ef) < 0.999:
+			print('  向きがずれています。camrig_core.py の ROT_ORDER を "yxz" にして Re-Init Extensions してください')
