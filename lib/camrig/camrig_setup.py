@@ -15,7 +15,8 @@ camrig_setup - camera_rig_3d / camera_rig_2d のセットアップ (td-utils/lib
 			 Groups  : Sequence「Grp」(1 ブロック = グループ 1 つ。初期は Group1 / Group2 / Group3 / Group4)
 			 Switch  : Swgroup / Sworder / Swupdate / Swindex / Swblendtime / Swblendease
 			 Impact  : Impact (Pulse) / Imp*
-			 Render  : Rendergeo / Renderlights (3D) / Resolution / Bgcolor / Dofquality / Dofmaxradius (3D)
+			 Effects : Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius (3D。全カメラ共通)
+			 Render  : Rendergeo / Renderlights (3D) / Resolution / Bgcolor
 			 Control : Rebuildcams / Checkrotation (3D)
 			 Preset  : Jsonfile / Jsonexport / Jsonimport
 	 Sequence の作り方は公式ドキュメントどおり (appendSequence -> ブロック内のパラメータを素の名前で追加 ->
@@ -30,37 +31,43 @@ import traceback
 SETUP_VERSION = 1
 INITIAL_GROUPS = ('Group1', 'Group2', 'Group3', 'Group4')
 INITIAL_CAM = {
-	'3d': {'name': 'cam3d_1', 'group': 'Group1', 'motion': '3d_orbit', 'motionspeed': 0.1, 'motionamount': 1.0, 'distance': 10.0},
-	'2d': {'name': 'cam2d_1', 'group': 'Group1', 'motion': '2d_float', 'motionspeed': 0.1, 'motionamount': 1.0, 'distance': 2.0},
+	'3d': {'name': 'cam3d_1', 'group': 'Group1', 'motion': '3d_orbit', 'distance': 10.0},
+	'2d': {'name': 'cam2d_1', 'group': 'Group1', 'motion': '2d_float', 'distance': 2.0},
 }
-CAM_BLOCK_SIZE = {'3d': 23, '2d': 8}     # Cam の 1 ブロックのパラメータ組 (ParGroup) の数
+CAM_BLOCK_SIZE = {'3d': 23, '2d': 14}    # Cam の 1 ブロックのパラメータ組 (ParGroup) の数 (見出しも 1 組)
 STATIC_POS = (0.0, 2.5, 10.0)             # Static の Position の初期値 (前の Static の基準の位置に近い)
+SWAP_MENU_SOURCE = "tdu.TableMenu(me.op('swap_menu'), nameCol='name', labelCol='label')"   # Swap A / B の項目
 APERTURE_SCALE = 0.01                    # ぼけの強さ = Aperture x DOF x APERTURE_SCALE
 
 # --- パラメータの並び・セクション・ラベル (2026-12-13 の VISTA_SCENE/camera_rig の手直しに合わせる) ---
 #   ラベルの {D} は '3D' / '2D'。セクション = True の組の上に区切り線が入る。
 #   setup は実行のたびに、既存のパラメータにもラベル・セクション・並び (Cam 以外のページ) を当て直す
 def pageNames(D):
+	if D == '3D':
+		return ('Cameras ' + D, 'Groups', 'Switch', 'Impact', 'Effects', 'Render', 'Control', 'Preset')
 	return ('Cameras ' + D, 'Groups', 'Switch', 'Impact', 'Render', 'Control', 'Preset')
 
 
 CAM_LABEL = {'Cam': 'Cameras {D}', 'Grp': 'Groups {D}'}   # Sequence のヘッダーのラベル
 # Cam のブロック: (基本名, ラベル, セクション)。この順に作る
+#   共通 (Name ... Rotation Strength) のあとに、モーションごとの見出し (hdr*: Header) とそのモーションのパラメータ。
+#   見出しの下はそのモーションのときだけ有効 (camrig_core.MOTION_SECTIONS / CameraRigBase._applyEnable)
 CAM_LAYOUT = {
 	'3d': (('name', 'Name', False), ('group', 'Group', False), ('motion', 'Motion', False),
-		   ('position', 'Position (Static)', False), ('motionspeed', 'Motion Speed (cycle/s)', False), ('motionamount', 'Motion Amount', False),
-		   ('rotstrength', 'Rotation Strength', False), ('target', 'Target', False), ('lookat', 'Look At', False),
+		   ('target', 'Target', False), ('lookat', 'Look At', False),
 		   ('focusop', 'Focus OP (SOP / POP / Geometry COMP)', False), ('fov', 'FOV (deg)', False),
-		   ('distance', 'Distance', False),
-		   ('shake', 'Shake', True), ('shakespeed', 'Shake Speed', False), ('shakeamount', 'Shake Amount', False),
-		   ('dof', 'DOF', True), ('aperture', 'Aperture', False),
-		   ('orbitaxis', 'Axis', True), ('axisoffset', 'Axis Offset', False), ('orbitspeed', 'Orbit Speed', False),
-		   ('rollspeed', 'Roll Speed', False),
-		   ('theta', 'Theta', True), ('phi', 'Phi', False)),
+		   ('distance', 'Distance', False), ('rotstrength', 'Rotation Strength', False),
+		   ('hdrstatic', 'Static', True), ('position', 'Position', False),
+		   ('hdrorbit', 'Orbit', True), ('orbitrate', 'Speed (rev/s)', False),
+		   ('orbitaxis', 'Axis', False), ('axisoffset', 'Axis Offset', False),
+		   ('hdrfly', 'Fly-through', True), ('flyrate', 'Speed (cycle/s)', False), ('flysway', 'Sway', False),
+		   ('theta', 'Theta', False), ('phi', 'Phi', False),
+		   ('hdrdolly', 'Dolly Zoom', True), ('dollyrate', 'Speed (cycle/s)', False), ('dollydepth', 'Depth', False)),
 	'2d': (('name', 'Name', False), ('group', 'Group', False), ('motion', 'Motion', False),
-		   ('motionspeed', 'Motion Speed (cycle/s)', False), ('motionamount', 'Motion Amount', False),
-		   ('rotstrength', 'Rotation Strength', False), ('distance', 'Distance', False),
-		   ('rollspeed', 'Roll Speed', False)),
+		   ('distance', 'Distance', False), ('rotstrength', 'Rotation Strength', False),
+		   ('hdrpan', 'Pan', True), ('panrate', 'Speed (cycle/s)', False), ('panamount', 'Amount', False),
+		   ('hdrzoom', 'Zoom', True), ('zoomrate', 'Speed (cycle/s)', False), ('zoomamount', 'Amount', False),
+		   ('hdrfloat', 'Float', True), ('floatrate', 'Speed (cycle/s)', False), ('floatamount', 'Amount', False)),
 }
 GRP_LAYOUT = (('label', 'Name', False),)
 # Cam 以外のページ: (パラメータ組の名前, ラベル, セクション)。'Header*' は見出し (無ければ作る)。3D / 2D に無いものは飛ばす
@@ -76,8 +83,11 @@ PAGE_LAYOUT = {
 			   ('Impspinease', 'Spin Ease {D}', False),
 			   ('Impreset', 'Reset Spin {D}', True), ('Impresettime', 'Reset Time {D} (s)', False),
 			   ('Impresetease', 'Reset Ease {D}', False)),
+	'Effects': (('Headershake', 'Shake (all cameras)', True), ('Fxshake', 'Shake', False),
+				('Fxshakespeed', 'Shake Speed', False), ('Fxshakeamount', 'Shake Amount', False),
+				('Headerdof', 'DOF (all cameras)', True), ('Fxdof', 'DOF', False), ('Fxaperture', 'Aperture', False),
+				('Dofquality', 'DOF Quality (samples)', False), ('Dofmaxradius', 'DOF Max Radius', False)),
 	'Render': (('Resolution', 'Resolution', False), ('Bgcolor', 'Background', False),
-			   ('Dofquality', 'DOF Quality (samples)', False), ('Dofmaxradius', 'DOF Max Radius', False),
 			   ('Rendergeo', 'Geometry {D} (null = preview)', False), ('Renderlights', 'Lights {D} (paths, space separated)', False)),
 	'Control': (('Rebuildcams', 'Rebuild Cameras', False), ('Checkrotation', 'Check Rotation', False),
 				('Activegroup', 'Active Group', True),
@@ -273,7 +283,7 @@ class _Builder:
 		if core is None:
 			raise ValueError('[camrig_setup] Text DAT "camrig_core" not found in %s (File = camrig_core.py)' % comp.path)
 		self.M = core.module
-		if getattr(self.M, 'CORE_VERSION', 0) < 6:
+		if getattr(self.M, 'CORE_VERSION', 0) < 7:
 			raise ValueError('[camrig_setup] camrig_core is out of date. Press Reload File on its File page, then run again')
 		if comp.op(extName) is None:
 			raise ValueError('[camrig_setup] extension Text DAT "%s" not found in %s' % (extName, comp.path))
@@ -369,12 +379,21 @@ class _Builder:
 			for p, v in zip(pg.appendXYZ('Position', label='Position (Static)'), STATIC_POS):
 				self.setDefault(p, v)
 
+		def header(base):
+			def mk():
+				pg.appendHeader(base.capitalize(), label=base)
+			return mk
+
+		def rate(base, default=0.1):
+			return lambda: self.addFloat(pg, base.capitalize(), base, default, lo=0.0, normMax=2.0)
+
+		def amount(base, default=1.0):
+			return lambda: self.addFloat(pg, base.capitalize(), base, default, lo=0.0, normMax=3.0)
+
 		make = {
 			'name': name,
 			'group': lambda: self.addMenu(pg, 'Group', 'Group', gn, gl, M.NONE),
 			'motion': motion,
-			'motionspeed': lambda: self.addFloat(pg, 'Motionspeed', 'Motion Speed (cycle/s)', 0.1, lo=0.0, normMax=2.0),
-			'motionamount': lambda: self.addFloat(pg, 'Motionamount', 'Motion Amount', 1.0, lo=0.0, normMax=3.0),
 			'rotstrength': lambda: self.addFloat(pg, 'Rotstrength', 'Rotation Strength', 0.0, lo=0.0, normMax=2.0),
 			'target': lambda: self.addMenu(pg, 'Target', 'Target', ['lookat', 'focusop'], ['Look At', 'Focus OP'], 'lookat'),
 			'lookat': lambda: pg.appendXYZ('Lookat', label='Look At'),
@@ -382,18 +401,25 @@ class _Builder:
 			'focusop': lambda: pg.appendOP('Focusop', label='Focus OP'),
 			'fov': lambda: self.addFloat(pg, 'Fov', 'FOV (deg)', 45.0, lo=1.0, hi=170.0, normMin=10.0, normMax=120.0),
 			'distance': distance,
-			'shake': lambda: self.addToggle(pg, 'Shake', 'Shake'),
-			'shakespeed': lambda: self.addFloat(pg, 'Shakespeed', 'Shake Speed', 1.0, lo=0.0, normMax=4.0),
-			'shakeamount': lambda: self.addFloat(pg, 'Shakeamount', 'Shake Amount', 0.5, lo=0.0, normMax=3.0),
-			'dof': lambda: self.addToggle(pg, 'Dof', 'DOF'),
-			'aperture': lambda: self.addFloat(pg, 'Aperture', 'Aperture', 0.5, lo=0.0, normMax=2.0),
+			'orbitrate': lambda: self.addFloat(pg, 'Orbitrate', 'Speed (rev/s)', 0.1, normMin=-1.0, normMax=1.0),
 			'orbitaxis': lambda: self.addMenu(pg, 'Orbitaxis', 'Axis', M.ORBIT_AXIS_NAMES, M.ORBIT_AXIS_LABELS, 'y'),
 			'axisoffset': lambda: self.addFloat(pg, 'Axisoffset', 'Axis Offset', 2.5, normMin=-10.0, normMax=10.0),
-			'orbitspeed': lambda: self.addFloat(pg, 'Orbitspeed', 'Orbit Speed', 0.0, normMin=-90.0, normMax=90.0),
-			'rollspeed': lambda: self.addFloat(pg, 'Rollspeed', 'Roll Speed', 0.0, normMin=-90.0, normMax=90.0),
+			'flyrate': rate('flyrate'),
+			'flysway': amount('flysway'),
 			'theta': lambda: self.addFloat(pg, 'Theta', 'Theta', 0.0, normMin=-180.0, normMax=180.0),
 			'phi': lambda: self.addFloat(pg, 'Phi', 'Phi', 15.0, normMin=-90.0, normMax=90.0),
+			'dollyrate': rate('dollyrate'),
+			'dollydepth': lambda: self.addFloat(pg, 'Dollydepth', 'Depth', 1.0, lo=0.0, hi=1.6, normMax=1.6),
+			'panrate': rate('panrate'),
+			'panamount': amount('panamount'),
+			'zoomrate': rate('zoomrate'),
+			'zoomamount': amount('zoomamount'),
+			'floatrate': rate('floatrate'),
+			'floatamount': amount('floatamount'),
 		}
+		for base, _, _ in CAM_LAYOUT[self.dim]:
+			if base.startswith('hdr'):
+				make[base] = header(base)
 		for base, _, _ in CAM_LAYOUT[self.dim]:
 			make[base]()
 
@@ -540,8 +566,35 @@ class _Builder:
 			for p, v in zip(pg.appendRGBA('Bgcolor', label='Background'), (0.0, 0.0, 0.0, 1.0)):
 				self.setDefault(p, v)
 			self.added.append('Bgcolor')
+
+	def buildEffects(self):
+		"""3D: 共通の Shake / DOF (全カメラに掛かる)。以前 Render ページにあった Dofquality / Dofmaxradius は値を残して移す"""
 		if not self.is3d:
 			return
+		pg = self.page('Effects')
+		for name in ('Dofquality', 'Dofmaxradius'):
+			p = getattr(self.comp.par, name, None)
+			if p is not None and p.page.name != 'Effects':
+				keep = (p.mode, p.val, p.expr)
+				p.destroy()
+				self.log('moving %s to page Effects' % name)
+				self._moved = getattr(self, '_moved', {})
+				self._moved[name] = keep
+		if not self.exists('Fxshake'):
+			self.addToggle(pg, 'Fxshake', 'Shake')
+			self.added.append('Fxshake')
+		if not self.exists('Fxshakespeed'):
+			self.addFloat(pg, 'Fxshakespeed', 'Shake Speed', 1.0, lo=0.0, normMax=4.0)
+			self.added.append('Fxshakespeed')
+		if not self.exists('Fxshakeamount'):
+			self.addFloat(pg, 'Fxshakeamount', 'Shake Amount', 0.5, lo=0.0, normMax=3.0)
+			self.added.append('Fxshakeamount')
+		if not self.exists('Fxdof'):
+			self.addToggle(pg, 'Fxdof', 'DOF')
+			self.added.append('Fxdof')
+		if not self.exists('Fxaperture'):
+			self.addFloat(pg, 'Fxaperture', 'Aperture', 0.5, lo=0.0, normMax=2.0)
+			self.added.append('Fxaperture')
 		if not self.exists('Dofquality'):
 			p = pg.appendInt('Dofquality', label='DOF Quality (samples)')[0]
 			p.min, p.max = 8, 128
@@ -551,6 +604,22 @@ class _Builder:
 		if not self.exists('Dofmaxradius'):
 			self.addFloat(pg, 'Dofmaxradius', 'DOF Max Radius (fraction of height)', 0.02, lo=0.0, normMax=0.1)
 			self.added.append('Dofmaxradius')
+		for name, (mode, val, expr) in getattr(self, '_moved', {}).items():
+			p = getattr(self.comp.par, name)
+			if mode == ParMode.EXPRESSION:
+				p.expr = expr
+				p.mode = mode
+			else:
+				p.val = val
+		# Shake / DOF を切っているときは、その下のパラメータを無効にする (式は TD が評価する)
+		for names, flag in ((('Fxshakespeed', 'Fxshakeamount'), 'Fxshake'),
+							(('Fxaperture', 'Dofquality', 'Dofmaxradius'), 'Fxdof')):
+			for name in names:
+				p = getattr(self.comp.par, name)
+				e = 'me.par.%s.eval()' % flag
+				if hasattr(p, 'enableExpr'):
+					if p.enableExpr != e:
+						p.enableExpr = e
 
 	def buildControl(self):
 		pg = self.page('Control')
@@ -588,6 +657,11 @@ class _Builder:
 			if not self.exists(name):
 				self.addMenu(pg, name, name, [self.M.NONE], ['(none)'], self.M.NONE)
 				self.added.append(name)
+			# 項目は Table DAT swap_menu から読む (拡張は表だけを書き換える。メニューの定義を書き換えると
+			# パラメータのダイアログが作り直されてスクロールが先頭に戻るため)
+			p = getattr(self.comp.par, name)
+			if p.menuSource != SWAP_MENU_SOURCE:
+				p.menuSource = SWAP_MENU_SOURCE
 		if not self.exists('Reorderswap'):
 			pg.appendPulse('Reorderswap', label='Swap Cameras')
 			self.added.append('Reorderswap')
@@ -696,6 +770,18 @@ class _Builder:
 			p.menuNames = list(names)
 			p.menuLabels = list(labels)
 			new = M.PRESET_MOTION_ALIAS.get(old, old)
+			if old == '2d_rotate':
+				# 廃止した Rotate: 回転の速さを Rotation Strength に足す (Static + Rotation Strength と同じ)
+				pre = p.name[:-len('motion')]
+				blk = {}
+				for key in ('rotaterate', 'motionspeed', 'motionamount', 'rotstrength'):
+					q = getattr(self.comp.par, pre + key, None)
+					if q is not None and q.mode == ParMode.CONSTANT:
+						blk[key] = q.eval()
+				q = getattr(self.comp.par, pre + 'rotstrength', None)
+				if q is not None and q.mode == ParMode.CONSTANT:
+					q.val = M.rotateToStrength(blk)
+					self.log('%s: Rotate replaced with Static + Rotation Strength %g' % (p.name, q.eval()))
 			if new != old or old not in names:
 				p.val = new if new in names else names[0]
 				self.log('%s: motion %s replaced with %s' % (p.name, old, p.eval()))
@@ -808,6 +894,11 @@ class _Builder:
 		clock = self.node('clock', constantCHOP, -600, 300)
 		self.setParAny(clock, ('name0',), 'clock', 'name0')
 		self.setParAny(clock, ('value0',), 'absTime.frame % 100000', 'value0', expr=True)
+
+		sm = self.node('swap_menu', tableDAT, -600, -150)
+		if sm.numRows < 1 or sm[0, 0].val != 'name':
+			sm.clear()
+			sm.appendRows([['name', 'label'], [M.NONE, '(none)']])
 
 		st = self.node('rig_state', tableDAT, -600, 0)
 		if st.numRows != len(M.STATE_ROWS) + 1 or st.numCols != 2:
@@ -929,9 +1020,93 @@ class _Builder:
 		self.setParAny(ex, ('tablechange',), True, 'Table Change')
 		self.setParAny(ex, ('active',), True, 'Active')
 
+	def refreshSeqTemplates(self):
+		"""Sequence を作り直したとき (rebuild=True) の古い定義の上書き。
+		   TD は Sequence のブロック番号ごとに定義 (ラベル・メニューの項目・既定値など) を覚えていて、ページを消して同じ名前の
+		   Sequence を作り直しても、前にあった番号のブロックを足すと古い定義で作られる (2026-12-28 確認)。
+		   定義の共有は「ブロック 0 と新しい番号のブロック」と「古い定義の残った番号のブロック」に分かれていて、
+		   あるブロックに「違う値を書いてから戻す」と同じ側のブロックにだけ書き込まれる (同じ値の代入は無視される)。
+		   そこで前のブロック数まで増やし、全ブロックで定義を書き直してから (値は変えない)、ブロック数を戻す"""
+		M = self.M
+		for seqName, keep in ((M.CAM_SEQ, 1), (M.GRP_SEQ, len(INITIAL_GROUPS))):
+			n = self.staleBlocks.get(seqName, 0)
+			seq = getattr(self.comp.seq, seqName, None)
+			if seq is None or n <= 1:
+				continue
+			try:
+				seq.numBlocks = max(n, keep)
+				rx = re.compile(r'^%s0(?!\d)' % seqName)
+				for p in [q for q in self.comp.customPars if rx.match(q.name)]:
+					rest = p.name[len(seqName) + 1:]
+					for i in range(seq.numBlocks):
+						q = getattr(self.comp.par, '%s%d%s' % (seqName, i, rest), None)
+						if q is not None:
+							self._forceDef(q, p)
+				seq.numBlocks = keep
+				self.log('refreshed block definitions of Sequence %s (%d old blocks)' % (seqName, n))
+			except Exception as e:
+				print(traceback.format_exc())
+				self.log('!!! cannot refresh Sequence %s block definitions: %r' % (seqName, e))
+
+	@staticmethod
+	def _forceDef(p, ref):
+		"""p の定義を一度違う値にしてから ref (ブロック 0 の同じパラメータ) の定義にする (p と定義を共有するブロックにも入る)。値は変えない"""
+		try:
+			val = p.val
+		except Exception:
+			val = None
+
+		def flip(attr, dummy):
+			try:
+				v = getattr(ref, attr)
+			except Exception:
+				return
+			if v is None:
+				return
+			try:
+				setattr(p, attr, dummy(v))
+				setattr(p, attr, v)
+			except Exception:
+				pass
+		flip('label', lambda v: v + ' ')
+		if p.isMenu:
+			flip('menuNames', lambda v: list(v) + ['__tmp__'])
+			flip('menuLabels', lambda v: list(v) + ['__tmp__'])
+		num = lambda v: v + 1 if isinstance(v, (int, float)) and not isinstance(v, bool) else v
+		if p.isNumber:
+			for attr in ('default', 'min', 'max', 'normMin', 'normMax'):
+				flip(attr, num)
+			for attr in ('clampMin', 'clampMax'):
+				flip(attr, lambda v: not v)
+		elif p.isString:
+			flip('default', lambda v: str(v) + '_')
+		elif p.isToggle:
+			flip('default', lambda v: not v)
+		flip('startSection', lambda v: not v)
+		flip('enableExpr', lambda v: 'True' if v != 'True' else 'False')
+		try:
+			if val is not None and p.style != 'Header' and p.val != val:
+				p.val = val
+		except Exception:
+			pass
+
+	def applyEnableExprs(self):
+		"""Cam のブロックの enableExpr (全ブロック共有なのでブロック 0 に書く。拡張の _applyEnable と同じ)"""
+		M = self.M
+		for base, expr in M.enableRules(self.dim):
+			for p in self.comp.customPars:
+				if re.match(r'^%s0%s[xyzw]?$' % (M.CAM_SEQ, base), p.name) and p.enableExpr != expr:
+					p.enableExpr = expr
+
 	def run(self):
 		self.log('target:', self.comp.path)
+		self.staleBlocks = {}
 		if self.rebuild:
+			for seqName in (self.M.CAM_SEQ, self.M.GRP_SEQ):
+				try:
+					self.staleBlocks[seqName] = int(getattr(self.comp.seq, seqName).numBlocks)
+				except Exception:
+					pass
 			for name in self.pageNames + ('Cameras',):     # Cameras = 2026-12-13 の分割直後のページ名
 				if name in self.pages:
 					self.pages.pop(name).destroy()
@@ -940,11 +1115,14 @@ class _Builder:
 		self.buildGroupSeq()
 		self.buildSwitch()
 		self.buildImpact()
+		self.buildEffects()
 		self.buildRender()
 		self.buildControl()
 		self.buildPreset()
 		self.sortPages()
 		self.applyLayout()
+		self.applyEnableExprs()
+		self.refreshSeqTemplates()
 		self.buildNodes()
 		self.buildWatchers()
 		if self.added:

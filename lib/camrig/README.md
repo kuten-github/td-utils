@@ -24,23 +24,41 @@
 
 | ページ | パラメータ |
 |---|---|
-| Cameras 3D / Cameras 2D | Sequence `Cam`（ブロック: Name / Group / Motion / Position（3D）/ Motionspeed / Motionamount / Rotstrength / …） |
+| Cameras 3D / Cameras 2D | Sequence `Cam`（ブロック: 共通の Name / Group / Motion / … / Rotstrength のあとに、モーションごとの見出し `Hdr*` とそのモーションのパラメータ。下の表） |
 | Groups | Sequence `Grp`（ブロック: Label） |
 | Switch | Swgroup / Sworder / Swupdate / Swindex / Swblendtime / Swblendease |
 | Impact | Impact（Pulse）/ Impduration / Impattack / Impattackease / Impreleaseease / Impspinease / Impspin / Impspindir / Impzoom / Impswitchpeak / Impreset（Pulse。インパクトで足した回転を基準の角度へ戻す）/ Impresettime / Impresetease |
-| Render | Rendergeo / Renderlights（3D）/ Resolution / Bgcolor / Dofquality・Dofmaxradius（3D） |
-| Control | Rebuildcams / Checkrotation（3D）/ Activegroup（読み取り専用。Swgroup の名前を式で表示）/ Reordera・Reorderb（Swap A / B。Active Group のカメラのメニュー「番号: カメラ名 (モーション)」。項目名 = ブロック番号）・Reorderswap（A と B を入れ替える。今のカメラは入れ替え後の番号に付いていく） |
+| Effects（3D） | 全カメラ共通の Shake / DOF: Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius（Shake / DOF を切ると下のパラメータは無効） |
+| Render | Rendergeo / Renderlights（3D）/ Resolution / Bgcolor |
+| Control | Rebuildcams / Checkrotation（3D）/ Activegroup（読み取り専用。Swgroup の名前を式で表示）/ Reordera・Reorderb（Swap A / B。全カメラのメニュー「番号: カメラ名」。グループでは絞らない（グループを変えるたびに項目が変わらないように）。項目は Table DAT `swap_menu` から `menuSource` で読み、拡張は表だけを書き換える（メニューの定義を書き換えるとパラメータのダイアログのスクロールが先頭に戻るため）。項目名 = ブロック番号）・Reorderswap（A と B を入れ替える。今のカメラは入れ替え後の番号に付いていく） |
 | Preset | Jsonfile / Jsonexport / Jsonimport |
 
 カメラのブロックの補足:
 
-- **Static** は定点カメラです。3D は `Position`（XYZ。ワールド座標）に置かれ、注視点（Look At / Focus OP）を向きます。Static のときは Motionspeed / Motionamount が無効（3D は Distance も無効）になり、Position は Static のときだけ有効になります。Orbit Speed / Roll Speed / Shake / Rotation Strength は Static でも効きます
+Cam のブロック（CORE_VERSION 7）:
+
+| | 3D | 2D |
+|---|---|---|
+| 共通 | Name / Group / Motion / Target / Lookat / Focusop / Fov / Distance / Rotstrength | Name / Group / Motion / Distance / Rotstrength |
+| 見出しとその下 | **Static**: Position（XYZ）<br>**Orbit**: Orbitrate（周/秒）/ Orbitaxis / Axisoffset<br>**Fly-through**: Flyrate（往復/秒）/ Flysway / Theta / Phi<br>**Dolly Zoom**: Dollyrate（往復/秒）/ Dollydepth | **Pan**: Panrate / Panamount<br>**Zoom**: Zoomrate / Zoomamount<br>**Float**: Floatrate / Floatamount |
+| ブロックの組の数 | 23 | 14 |
+
+- 見出し（`Hdrstatic` / `Hdrorbit` …）は Header です。見出しとその下のパラメータは、そのモーションのときだけ有効になります
+- 3D: Static では Distance が無効（Position に置く）。Fly-through は常に Look At を見るので Target / Focus OP が無効。それ以外は Target に合わせて Look At / Focus OP のどちらかが有効
+- 有効 / 無効は `enableExpr`（式）で決めます。`enableExpr` と `enable` は Sequence の全ブロックで共有されるので、式はブロックの番号を書かず `me.curPar.sequenceBlock.par.Motion` のように評価中のブロックを見ます。拡張はメニューを変えるたびにパラメータを書き換えません
+- **Static** は定点カメラです。3D は `Position`（XYZ。ワールド座標）に置かれ、注視点（Look At / Focus OP）を向きます。Rotation Strength と Effects の Shake は Static でも効きます
 - **Rotation Strength** はロール（2D は rz）を一方向に足し続けます。角速度 = Strength × 30 度/秒。値を変えても角度は跳ばず、そこから速さだけ変わります
-- Position は CORE_VERSION 6 で追加しました（3D の Cam のブロックが 22 → 23 組）。前の版で作ったモジュールは setup が警告を出すので、Export JSON → `rebuild=True` で setup → Import JSON で値を戻してください（Position が無いブロックの Static は、前と同じ「注視点から Distance 離れた位置」になります）
+- Shake の揺れの大きさはカメラから注視点までの距離に比例します
+- CORE_VERSION 7 で廃止: Motionspeed / Motionamount（モーションごとの Speed / Amount に分けた）、Orbitspeed / Rollspeed（Orbit の Speed と Rotation Strength と効果が重なるため）、カメラごとの Shake / DOF（Effects ページへ）。前の版で作ったモジュールは setup が警告を出すので、Export JSON → `rebuild=True` で setup → Import JSON で値を戻してください（読み込みで次のように読み替えます）
+  - 2D の Rotate モーションも廃止しました（Static + Rotation Strength と同じ効果）。Rotate のカメラは Static になり、回転数（Motion Speed × Motion Amount 回転/秒）を Rotation Strength に足します（1 回転/秒 = Strength 12）
+  - Orbit の Speed = 前の Motion Speed × Motion Amount。それ以外のモーションの Speed / Amount = 前の Motion Speed / Motion Amount
+  - Effects（effects が無いファイル）: Shake / DOF のそれぞれ、有効になっている最初のカメラ（無ければ 1 台目）の値
 
 Preset（Export / Import JSON）: 式やバインドが入っているパラメータは、値ではなく `{"expr": "式"}` / `{"bind": "バインド先"}` で書き出し、読み込むと式 / バインドに戻ります。値で書かれた項目を読み込むと、そのパラメータは定数になります（Export モード = CHOP から書き込まれている値は、その時の値を定数として書きます）。
 
 並び・セクション・見出し・ラベルは camrig_setup.py の `CAM_LAYOUT` / `PAGE_LAYOUT` で決めています（VISTA_SCENE/camera_rig で手直しした形式）。setup は実行のたびに、既存のパラメータにもラベル・セクション・並びを当て直します。ただし Sequence のブロックの中の並びは、作り直さないと変わりません（setup が警告を出します。`rebuild=True` で作り直し、値は Export / Import JSON で戻します）。
+
+TD は Sequence のブロック番号ごとに定義（ラベル・メニューの項目・既定値・enableExpr）を覚えていて、同じ名前の Sequence を作り直しても、前にあった番号のブロックは古い定義で作られます。`rebuild=True` の setup は、前のブロック数まで増やして全ブロックの定義をブロック 0 に合わせてから、ブロック数を戻します（`refreshSeqTemplates`）。
 
 出力: `out1` = 映像（TOP）、`out2` = 状態（CHOP）。チャンネル名の末尾に次元が付きます（3D と 2D の out2 を Merge しても重ならないように）。
 
@@ -56,11 +74,13 @@ Preset（Export / Import JSON）: 式やバインドが入っているパラメ�
 
 例: `cam3d` `tx3d` `rz3d` `theta3d` `speed2d`。
 
-## プリセット（version 5）
+## プリセット（version 6）
 
 ```json
-{"format": "camera_rig_preset", "version": 5, "dim": "3d",
- "cameras": [...], "groups": [...], "switch": {...}, "impact": {...}}
+{"format": "camera_rig_preset", "version": 6, "dim": "3d",
+ "cameras": [...], "groups": [...], "switch": {...}, "impact": {...}, "effects": {...}}
 ```
+
+version 5 のファイルも読めます（カメラのブロックを今の形に読み替え、effects はカメラごとの Shake / DOF から作ります）。
 
 3D / 2D が 1 つだった旧 camera_rig のファイル（version 4 以前）も読めます。そのモジュールの次元の部分だけを読みます（S3d* / S2d* → Sw*、I3d* / I2d* → Imp*）。

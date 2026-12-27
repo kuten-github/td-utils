@@ -23,10 +23,11 @@ CookCams / CookOuts / CookState を呼んで行う。
   インパクトの状態は rig_state ではなく拡張のメモリ (self.impact) に持つ
 
 パラメータ名 (同じ COMP の中で、どの Sequence 名もどのブロックの基本名とも重ならないこと)
-  Sequence Cam (ブロック: Name / Group / Motion / ...)  Sequence Grp (ブロック: Label)
+  Sequence Cam (ブロック: Name / Group / Motion / ... / モーションごとの見出し Hdr* とそのパラメータ)  Sequence Grp (ブロック: Label)
   Switch: Swgroup / Sworder / Swupdate / Swindex / Swblendtime / Swblendease
   Impact: Impact (Pulse) / Impduration / Impattack / Impattackease / Impreleaseease / Impspinease / Impspin / Impspindir / Impzoom / Impswitchpeak
-  Render: Rendergeo / Renderlights (3D) / Resolution / Bgcolor / Dofquality / Dofmaxradius (3D)
+  Effects (3D): Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius (全カメラ共通)
+  Render: Rendergeo / Renderlights (3D) / Resolution / Bgcolor
   Control: Rebuildcams / Checkrotation (3D)   Preset: Jsonfile / Jsonexport / Jsonimport
 
 回転の規約 (ROT_ORDER)
@@ -43,12 +44,13 @@ import os
 import random
 import re
 
-CORE_VERSION = 6                 # このファイルの版 (camrig_setup が古い DAT を検出する)
+CORE_VERSION = 7                 # このファイルの版 (camrig_setup が古い DAT を検出する)
 TAU = math.pi * 2.0
 DIMS = ('3d', '2d')
 CAM_SEQ = 'Cam'                  # カメラの Sequence 名
 GRP_SEQ = 'Grp'                  # グループの Sequence 名 (ブロックの基本名は Label)
 SWITCH_PAGE = 'Switch'
+EFFECTS_PAGE = 'Effects'          # 共通の Shake / DOF (3D)
 IMPACT_PAGE = 'Impact'
 # 拡張が作るカメラ COMP の配置 (setup のノードより右。重なるときは下へずらす)
 CAM_COL_X = 1300
@@ -62,12 +64,14 @@ DEF_EL = math.radians(15.0)      # 3D カメラの基準の仰角
 ROT_RATE_DEG = 30.0              # Rotation Strength = 1 のときのロールの角速度 (度/秒)。一方向に足していく
 ROT_DT_MAX = 0.1                 # 1 回の cook で足す時間の上限 (秒。止まっていたあとに角度が跳ばないように)
 PRESET_FORMAT = 'camera_rig_preset'
-PRESET_VERSION = 5               # 5 = 3D / 2D のモジュールに分けた (dim を持つ)。4 以前のファイルは同じ次元の部分を読む
+PRESET_VERSION = 6               # 6 = モーションごとのパラメータ + effects (共通の Shake / DOF)。5 = 3D / 2D に分けた (dim を持つ)
 PRESET_SKIP = ('Swindex',)       # 保存しない (読込で切り替えが起きる)
 PRESET_MOTION_ALIAS = {'3d_spiral': '3d_orbit', '3d_pass': '3d_flythrough',
 					   '3d_dolly': '3d_static', '3d_truck': '3d_static', '3d_crane': '3d_static', '3d_arc': '3d_static',
 					   '3d_drift': '3d_static', '3d_push': '3d_static', '3d_slide': '3d_static',
-					   '2d_push': '2d_static', '2d_slide': '2d_static'}   # 古いプリセットのモーション名の読み替え
+					   '2d_push': '2d_static', '2d_slide': '2d_static',
+					   '2d_rotate': '2d_static'}   # 古いプリセットのモーション名の読み替え
+# 2D Rotate (CORE 7 で廃止。Static + Rotation Strength と同じ) の回転数 (回転/秒) -> Rotation Strength (= 360 / ROT_RATE_DEG 倍)
 
 CAM_CHANS = ('tx', 'ty', 'tz', 'rx', 'ry', 'rz', 'fov', 'ortho',
 			 'tgtx', 'tgty', 'tgtz', 'roll', 'focus', 'aperture', 'dof', 'valid')
@@ -88,13 +92,53 @@ CAM_EXPR_MAP = (('tx', 'tx'), ('ty', 'ty'), ('tz', 'tz'), ('rx', 'rx'), ('ry', '
 MOTIONS_3D = (('3d_static', 'Static'), ('3d_orbit', 'Orbit'), ('3d_flythrough', 'Fly-through'),
 			  ('3d_dollyzoom', 'Dolly Zoom'))
 MOTIONS_2D = (('2d_static', 'Static'), ('2d_pan', 'Pan'), ('2d_zoom', 'Zoom'),
-			  ('2d_rotate', 'Rotate'), ('2d_float', 'Float'))
+			  ('2d_float', 'Float'))
 MOTION_NAMES_3D = [m for m, _ in MOTIONS_3D]
 MOTION_LABELS_3D = [l for _, l in MOTIONS_3D]
 MOTION_NAMES_2D = [m for m, _ in MOTIONS_2D]
 MOTION_LABELS_2D = [l for _, l in MOTIONS_2D]
 MOTION_SET_3D = frozenset(MOTION_NAMES_3D)
 MOTION_SET_2D = frozenset(MOTION_NAMES_2D)
+# モーションごとの見出し (Str、読み取り専用) とその下のパラメータ (ブロックの基本名。XYZ は Position のように組の名前)。
+#   そのモーションのときだけ有効になる。見出しの無いモーション (2D Static) は固有のパラメータが無い
+MOTION_SECTIONS = {
+	'3d': (('3d_static', 'hdrstatic', ('position',)),
+		   ('3d_orbit', 'hdrorbit', ('orbitrate', 'orbitaxis', 'axisoffset')),
+		   ('3d_flythrough', 'hdrfly', ('flyrate', 'flysway', 'theta', 'phi')),
+		   ('3d_dollyzoom', 'hdrdolly', ('dollyrate', 'dollydepth'))),
+	'2d': (('2d_pan', 'hdrpan', ('panrate', 'panamount')),
+		   ('2d_zoom', 'hdrzoom', ('zoomrate', 'zoomamount')),
+		   ('2d_float', 'hdrfloat', ('floatrate', 'floatamount'))),
+}
+# solve3d / solve2d の rate / amt に渡すパラメータ (基本名, 既定値)。None = 使わない
+MOTION_RATE = {'3d_orbit': (('orbitrate', 0.1), None),
+			   '3d_flythrough': (('flyrate', 0.1), ('flysway', 1.0)),
+			   '3d_dollyzoom': (('dollyrate', 0.1), ('dollydepth', 1.0)),
+			   '2d_pan': (('panrate', 0.1), ('panamount', 1.0)),
+			   '2d_zoom': (('zoomrate', 0.1), ('zoomamount', 1.0)),
+			   '2d_float': (('floatrate', 0.1), ('floatamount', 1.0))}
+
+
+def enableRules(dim):
+	"""Cam のブロックの [(基本名, enableExpr), ...]。enableExpr は Sequence の全ブロックで共有される (ブロック 0 に書けば全部に効く) ので、
+	   ブロックの番号は書かず、評価中のパラメータのブロック (me.curPar.sequenceBlock) の Motion / Target を見る"""
+	b = 'me.curPar.sequenceBlock.par'
+	m = '%s.Motion.eval()' % b
+	rules = []
+	for motion, hdr, bases in MOTION_SECTIONS[dim]:
+		e = "%s == '%s'" % (m, motion)
+		rules += [(hdr, e)] + [(x, e) for x in bases]
+	if dim == '3d':
+		tg = '%s.Target.eval()' % b
+		rules += [('distance', "%s != '3d_static'" % m),
+				  ('target', "%s != '3d_flythrough'" % m),
+				  ('lookat', "%s != 'focusop' or %s == '3d_flythrough'" % (tg, m)),
+				  ('focusop', "%s == 'focusop' and %s != '3d_flythrough'" % (tg, m))]
+	return rules
+
+
+# 共通の Shake / DOF (Effects ページ。3D)。プリセットの effects の項目
+EFFECT_PARS = ('Fxshake', 'Fxshakespeed', 'Fxshakeamount', 'Fxdof', 'Fxaperture', 'Dofquality', 'Dofmaxradius')
 
 _RE_CAM_NAME = re.compile(r'^cam(3d|2d)_(\d+)$')        # カメラの COMP 名
 _RE_CAM_PAR = re.compile(r'^Cam(?:\d+name)?$')           # Sequence のヘッダー / ブロックの Name
@@ -254,19 +298,20 @@ def impactSpinProgress(x, a, spinEase='smooth'):
 	return _easeOr(spinEase, 'smooth')(min(1.0, x / a))
 
 
-def solve3d(motion, t, speed, amt, dist, fov, rot, tgt, shake=False, shakeAmt=0.0,
-			tau=0.0, axis=(1.0, 0.0, 0.0), dirSign=1.0, orbitSpeed=0.0, rollSpeed=0.0,
-			shakeSpeed=1.0, axisOffset=2.5, theta=0.0, phi=15.0, staticPos=None):
+def solve3d(motion, t, dist, fov, rot, tgt, rate=0.1, amt=1.0, axis=(0.0, 1.0, 0.0), axisOffset=2.5,
+			theta=0.0, phi=15.0, staticPos=None, shake=False, shakeAmt=0.0, shakeSpeed=1.0):
 	"""3D カメラ。戻り値: (位置 [x, y, z], 注視点 [x, y, z], fov (度), roll (度))
-	   t = 絶対時間 (秒)、speed = サイクル/秒、amt = 大きさ、axis = Orbit の軸、
+	   t = 絶対時間 (秒)、rate / amt = 今のモーションの Speed (サイクル/秒) / 大きさ (拡張がモーションの見出しの下から選ぶ)、
+	   Orbit: rate = 1 秒の周回数 (amt は使わない)、axis = 軸、axisOffset = 軸方向のずらし
+	   Fly-through: rate = 往復 / 秒、amt = Sway (横揺れ)、theta / phi = 端の向き (度)
+	   Dolly Zoom: rate = 往復 / 秒、amt = Depth (寄り引きの深さ)
 	   rot = Rotation Strength で足してきたロールの角度 (度。拡張が毎フレーム積み上げる)、
 	   staticPos = Static の固定位置 (ワールド座標。None なら注視点から Distance 離れた基準の位置)、
-	   theta / phi = Fly-through の端の向き (度)、orbitSpeed / rollSpeed = 度/秒 (tau / dirSign は互換のため残す)"""
+	   shake = 共通の手ぶれ (Effects ページ。大きさは注視点までの距離に比例)"""
 	if motion not in MOTION_SET_3D:
 		motion = '3d_static'
 	dist = max(dist, 1e-3)
-	u = TAU * speed * t
-	az = 0.0
+	u = TAU * rate * t
 	el = DEF_EL
 	along = dist
 	fv = fov
@@ -275,8 +320,7 @@ def solve3d(motion, t, speed, amt, dist, fov, rot, tgt, shake=False, shakeAmt=0.
 		along = dist * k
 		fv = min(170.0, math.degrees(2.0 * math.atan(math.tan(math.radians(fov) * 0.5) / k)))
 	roll = float(rot)
-	ce = math.cos(el)
-	back = (math.sin(az) * ce, math.sin(el), math.cos(az) * ce)
+	back = (0.0, math.sin(el), math.cos(el))
 	pos = [tgt[k] + back[k] * along for k in range(3)]
 	if motion == '3d_static' and staticPos is not None:
 		pos = [float(staticPos[0]), float(staticPos[1]), float(staticPos[2])]
@@ -284,8 +328,7 @@ def solve3d(motion, t, speed, amt, dist, fov, rot, tgt, shake=False, shakeAmt=0.
 	if motion == '3d_orbit':
 		a, e1 = axisBasis(axis, 1.0)
 		e2 = (a[1] * e1[2] - a[2] * e1[1], a[2] * e1[0] - a[0] * e1[2], a[0] * e1[1] - a[1] * e1[0])
-		th = amt * u
-		c, sn = math.cos(th), math.sin(th)
+		c, sn = math.cos(u), math.sin(u)
 		pos = [tgt[k] + a[k] * axisOffset + dist * (c * e1[k] + sn * e2[k]) for k in range(3)]
 	elif motion == '3d_flythrough':
 		th, ph = math.radians(theta), math.radians(phi)
@@ -293,16 +336,10 @@ def solve3d(motion, t, speed, amt, dist, fov, rot, tgt, shake=False, shakeAmt=0.
 		s = axisBasis(a, 1.0)[1]
 		sn, c = math.sin(u), math.cos(u)
 		pos = [tgt[k] + a[k] * dist * c + s[k] * 0.3 * dist * amt * sn * abs(sn) for k in range(3)]
-	if orbitSpeed:
-		th = math.radians(orbitSpeed * t)
-		c, sn2 = math.cos(th), math.sin(th)
-		for q in (pos, tg):
-			dx, dz = q[0] - tgt[0], q[2] - tgt[2]
-			q[0] = tgt[0] + dx * c + dz * sn2
-			q[2] = tgt[2] - dx * sn2 + dz * c
 	if shake and shakeAmt:
 		s = 9.0 * t * shakeSpeed
-		a = shakeAmt * 0.01 * dist
+		d = math.sqrt(sum((pos[k] - tg[k]) ** 2 for k in range(3))) or dist
+		a = shakeAmt * 0.01 * d
 		pos[0] += a * Noise1(s, 11)
 		pos[1] += a * Noise1(s * 1.13 + 5.3, 12)
 		pos[2] += a * Noise1(s * 0.91 + 9.1, 13)
@@ -310,19 +347,18 @@ def solve3d(motion, t, speed, amt, dist, fov, rot, tgt, shake=False, shakeAmt=0.
 		tg[0] += b * Noise1(s * 1.07 + 2.2, 14)
 		tg[1] += b * Noise1(s * 0.97 + 7.7, 15)
 		tg[2] += b * Noise1(s * 1.21 + 3.9, 16)
-	if rollSpeed:
-		roll = wrap180(roll + rollSpeed * t)
 	return pos, tg, fv, roll
 
 
-def solve2d(motion, t, speed, amt, width, rot, tau=0.0, rollSpeed=0.0):
+def solve2d(motion, t, width, rot, rate=0.1, amt=1.0):
 	"""2D カメラ。戻り値: (x, y, 見える範囲の幅 (Ortho Width), rz (度))
+	   rate / amt = 今のモーションの Speed (サイクル/秒) / Amount、
 	   rot = Rotation Strength で足してきた回転の角度 (度。拡張が毎フレーム積み上げる)"""
 	if motion not in MOTION_SET_2D:
 		motion = '2d_static'
 	width = max(width, 1e-6)
-	u = TAU * speed * t
-	xn = speed * t * 4.0
+	u = TAU * rate * t
+	xn = rate * t * 4.0
 	x = y = 0.0
 	w = width
 	rz = 0.0
@@ -330,16 +366,12 @@ def solve2d(motion, t, speed, amt, width, rot, tau=0.0, rollSpeed=0.0):
 		x = 0.25 * width * amt * math.sin(u)
 	elif motion == '2d_zoom':
 		w = width * math.exp(-0.4 * amt * math.sin(u))
-	elif motion == '2d_rotate':
-		rz = math.degrees(amt * u)
 	elif motion == '2d_float':
 		x = 0.1 * width * amt * Noise1(xn, 1)
 		y = 0.1 * width * amt * Noise1(xn, 2)
 		w = width * (1.0 + 0.05 * amt * Noise1(xn, 3))
 		rz = 3.0 * amt * Noise1(xn, 4)
 	rz += rot
-	if rollSpeed:
-		rz += rollSpeed * t
 	return x, y, w, wrap180(rz)
 
 
@@ -446,14 +478,73 @@ def presetFromV4(data, dim):
 	return out
 
 
+# version 5 以前の Motion Speed / Motion Amount -> モーションごとのパラメータ (基本名: 'speed' / 'amount' / 'product' = Speed x Amount)
+_OLD_RATE_MAP = {
+	'3d': (('orbitrate', 'product'), ('flyrate', 'speed'), ('flysway', 'amount'),
+		   ('dollyrate', 'speed'), ('dollydepth', 'amount')),
+	'2d': (('panrate', 'speed'), ('panamount', 'amount'), ('zoomrate', 'speed'), ('zoomamount', 'amount'),
+		   ('floatrate', 'speed'), ('floatamount', 'amount')),
+}
+_OLD_CAM_KEYS = ('motionspeed', 'motionamount', 'orbitspeed', 'rollspeed', 'shake', 'shakespeed', 'shakeamount', 'dof', 'aperture',
+				  'rotaterate', 'hdrrotate')
+
+
 def fixCamBlock(dim, b):
-	"""プリセットのカメラのブロックを今の形に直す (古い Axis XYZ -> Orbitaxis、廃止したモーション名の読み替え)"""
+	"""プリセットのカメラのブロックを今の形に直す (古い Axis XYZ -> Orbitaxis、廃止したモーション名の読み替え、
+	   Motion Speed / Motion Amount -> モーションごとの Speed / Amount。廃止した項目は消す)"""
 	b = dict(b)
+	if b.get('motion') == '2d_rotate':
+		b['rotstrength'] = rotateToStrength(b)
 	if dim == '3d' and 'orbitaxis' not in b and 'axisx' in b:
 		b['orbitaxis'] = axisNameFromXYZ(b.get('axisx', 0), b.get('axisy', 0), b.get('axisz', 0))
 	if 'motion' in b:
 		b['motion'] = PRESET_MOTION_ALIAS.get(b['motion'], b['motion'])
+	if 'motionspeed' in b or 'motionamount' in b:
+		sp, am = b.get('motionspeed', 0.1), b.get('motionamount', 1.0)
+		num = isinstance(sp, (int, float)) and isinstance(am, (int, float)) and not isinstance(sp, bool)
+		src = {'speed': sp, 'amount': am, 'product': (float(sp) * float(am)) if num else sp}
+		for key, kind in _OLD_RATE_MAP.get(dim, ()):
+			if key not in b:
+				b[key] = src[kind]
+	for key in _OLD_CAM_KEYS:
+		b.pop(key, None)
 	return b
+
+
+def rotateToStrength(b):
+	"""廃止した 2D Rotate のブロック b (プリセットの dict) の回転の速さを Rotation Strength にする。
+	   回転数 = Rotaterate (CORE 7 の開発版) または Motion Speed x Motion Amount (CORE 6 以前)。
+	   Rotation Strength は一方向なので絶対値。今の Rotation Strength に足す (式のときは足せないので回転数の分だけ)"""
+	def num(v):
+		return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+	rev = num(b.get('rotaterate'))
+	if rev is None:
+		sp, am = num(b.get('motionspeed', 0.1)), num(b.get('motionamount', 1.0))
+		rev = sp * am if sp is not None and am is not None else 0.0
+	base = num(b.get('rotstrength', 0.0)) or 0.0
+	return round(base + abs(rev) * 360.0 / ROT_RATE_DEG, 6)
+
+
+def effectsFromCams(cams):
+	"""version 5 以前のプリセット (Shake / DOF がカメラごと) から共通の effects を作る。
+	   Shake / DOF のそれぞれ、有効になっている最初のカメラ (無ければ 1 台目) の値を使う"""
+	if not cams:
+		return {}
+
+	def first(flag):
+		for b in cams:
+			if isinstance(b, dict) and b.get(flag) is True:
+				return b
+		return cams[0] if isinstance(cams[0], dict) else {}
+
+	out = {}
+	for flag, keys in (('shake', (('shake', 'Fxshake'), ('shakespeed', 'Fxshakespeed'), ('shakeamount', 'Fxshakeamount'))),
+					   ('dof', (('dof', 'Fxdof'), ('aperture', 'Fxaperture')))):
+		b = first(flag)
+		for old, new in keys:
+			if old in b:
+				out[new] = b[old]
+	return out
 
 
 # ----------------------------------------------------------------------
@@ -587,7 +678,7 @@ class CameraRigBase:
 		self._syncGroups(initial=True)
 		self._syncCams(initial=True)
 		self._mirrorIndex()
-		self._applyTargetEnable()
+		self._applyEnable()
 		self._writeState()
 		self._log('init: %d cameras / %d groups' % (self._camCount(), len(self.groupNames)))
 
@@ -600,7 +691,7 @@ class CameraRigBase:
 		self._ensureOutputCam()
 		self._syncGroups()
 		self._syncCams()
-		self._applyTargetEnable()
+		self._applyEnable()
 
 	# ------------------------------------------------------------------
 	# Parameter Execute DAT / DAT Execute DAT から呼ばれる
@@ -669,28 +760,43 @@ class CameraRigBase:
 			self._syncGroups()
 		if 'cams' in todo:
 			self._syncCams()
-			self._applyTargetEnable()
+			self._applyEnable()
 		self._refreshSwapMenus()                 # 名前 / グループ / モーションの変更は _syncCams が早く抜けても反映する
 
-	def _applyTargetEnable(self):
-		"""カメラのパラメータの enable を設定する (違うときだけ代入)
-		   Static: Motion Speed / Motion Amount を無効 (3D は Distance も無効にし、Position を有効)
-		   3D: Target に合わせて Look At と Focus OP"""
+	def _camPars(self, i, base):
+		"""ブロック i の基本名 base のパラメータ (XYZ などの組は全部。Position -> positionx / y / z)"""
+		p = self._camPar(i, base)
+		if p is not None:
+			return [p]
+		out = []
+		for c in 'xyzw':
+			q = self._par('%s%d%s%s' % (CAM_SEQ, i, base, c))
+			if q is not None:
+				out.append(q)
+		return out
+
+	def _enableRules(self):
+		return enableRules(self.T)
+
+	def _applyEnable(self):
+		"""カメラのパラメータの有効 / 無効を enableExpr で決める。式は全ブロックで共有なので、違うときだけブロック 0 に書く
+		   (拡張はメニューが変わるたびに enable を書き換えない。パラメータのダイアログが作り直されないように)。
+		   そのモーションの見出しの下のパラメータだけ有効。3D: Static は Distance 無効、Fly-through は Target / Focus OP 無効
+		   (常に Look At)、それ以外は Target に合わせて Look At / Focus OP"""
 		try:
-			for i in range(self._camCount()):
-				static = str(self._cp(i, 'motion', '')) in ('3d_static', '2d_static')
-				wants = [('motionspeed', not static), ('motionamount', not static)]
-				if self.is3d:
-					useFocus = str(self._cp(i, 'target', 'lookat')) == 'focusop'
-					wants += [('lookatx', not useFocus), ('lookaty', not useFocus), ('lookatz', not useFocus),
-							 ('focusop', useFocus), ('distance', not static),
-							 ('positionx', static), ('positiony', static), ('positionz', static)]
-				for base, want in wants:
-					p = self._camPar(i, base)
-					if p is not None and bool(p.enable) != want:
-						p.enable = want
+			n = self._camCount()
+			if n < 1:
+				return
+			for base, expr in self._enableRules():
+				# 式が違うブロックがあれば (作り直した Sequence の古い定義など)、そのブロックで一度違う式にしてから書く
+				# (書いたブロックと定義を共有しているブロックにも入る)
+				for i in range(n):
+					for p in self._camPars(i, base):
+						if p.enableExpr != expr:
+							p.enableExpr = 'True' if expr != 'True' else 'False'
+							p.enableExpr = expr
 		except Exception as e:
-			self._errOnce('targetenable', 'cannot set parameter enable (further errors hidden): %r' % e)
+			self._errOnce('enable', 'cannot set parameter enable (further errors hidden): %r' % e)
 
 	def _presetCall(self, fn):
 		"""Export / Import JSON を実行し、結果をポップアップと Textport に出す (失敗しても理由をポップアップで出す)"""
@@ -1074,18 +1180,14 @@ class CameraRigBase:
 		self._refreshSwapMenus()
 
 	def _swapItems(self):
-		"""Swap A / B のメニューの (項目名, ラベル)。Active Group に入っているカメラ。項目名 = ブロック番号 (0 始まり)、
-		   ラベル = 'ブロック番号: カメラ名 (モーション)'。カメラが無ければ NONE (ラベル (none)) だけ"""
-		g = self._activeGroup()
-		labels = dict(MOTIONS_3D + MOTIONS_2D)
+		"""Swap A / B のメニューの (項目名, ラベル)。全カメラ (ブロックの順)。項目名 = ブロック番号 (0 始まり)、
+		   ラベル = 'ブロック番号: カメラ名'。カメラが無ければ NONE (ラベル (none)) だけ。
+		   グループ・モーションでは絞らない / ラベルに入れない (それらを変えるたびにメニューの項目が変わると、
+		   パラメータのダイアログが作り直されてスクロールが先頭に戻る)"""
 		names, labs = [], []
-		if g:
-			for i in range(self._camCount()):
-				if self._camGroup(i) != g:
-					continue
-				motion = str(self._cp(i, 'motion', ''))
-				names.append(str(i))
-				labs.append('%d: %s (%s)' % (i, self._cp(i, 'name', ''), labels.get(motion, motion)))
+		for i in range(self._camCount()):
+			names.append(str(i))
+			labs.append('%d: %s' % (i, self._cp(i, 'name', '')))
 		return (names, labs) if names else ([NONE], ['(none)'])
 
 	def _refreshSwapMenus(self):
@@ -1093,12 +1195,25 @@ class CameraRigBase:
 		   値は、新しい一覧にあればそのまま、なければ A = 1 つ目 / B = 2 つ目 (無ければ 1 つ目)"""
 		try:
 			names, labs = self._swapItems()
+			table = self.ownerComp.op('swap_menu')
+			if table is not None:
+				# 項目は menuSource (swap_menu) から読むので、表だけを書き換える (メニューの定義は書き換えない)
+				rows = [['name', 'label']] + [[n, l] for n, l in zip(names, labs)]
+				cur = [[c.val for c in r] for r in table.rows()]
+				if cur != rows:
+					table.clear()
+					table.appendRows(rows)
 			for pname, k in (('Reordera', 0), ('Reorderb', 1)):
 				p = self._par(pname)
 				if p is None or not p.isMenu:
 					continue
 				v = str(p.eval())
-				self._setMenu(p, names, labs, v if v in names else names[min(k, len(names) - 1)])
+				want = v if v in names else names[min(k, len(names) - 1)]
+				if table is not None and p.menuSource:
+					if p.eval() != want:
+						p.val = want
+				else:
+					self._setMenu(p, names, labs, want)
 		except Exception as e:
 			self._errOnce('swapmenu', 'cannot update Swap A / B menus (further errors hidden): %r' % e)
 
@@ -1178,23 +1293,37 @@ class CameraRigBase:
 		self._warnOnce('focusfam:' + o.path, 'Focus OP %s (%s) is not supported (SOP / POP / Geometry COMP only), using Look At' % (o.path, o.family))
 		return None
 
-	def _cam3dArgs(self, i):
-		"""3D カメラ i の solve3d の引数 (t / tau / dirSign 以外)"""
+	def _rateAmt(self, i, motion):
+		"""今のモーションの Speed / Amount (MOTION_RATE)。無いモーションは (0, 0)"""
+		spec = MOTION_RATE.get(motion)
+		if spec is None:
+			return 0.0, 0.0
+		(rn, rd), am = spec
+		rate = float(self._cp(i, rn, rd))
+		amt = float(self._cp(i, am[0], am[1])) if am else 1.0
+		return rate, amt
+
+	def _effects(self):
+		"""共通の Shake / DOF (Effects ページ)"""
+		return dict(shake=bool(self._val('Fxshake', False)),
+					shakeAmt=float(self._val('Fxshakeamount', 0.5)),
+					shakeSpeed=float(self._val('Fxshakespeed', 1.0)),
+					dof=1.0 if self._val('Fxdof', False) else 0.0,
+					aperture=float(self._val('Fxaperture', 0.5)))
+
+	def _cam3dArgs(self, i, fx=None):
+		"""3D カメラ i の solve3d の引数 (t 以外)"""
 		motion = str(self._cp(i, 'motion', ''))
-		return dict(motion=motion,
-					speed=float(self._cp(i, 'motionspeed', 0.1)),
-					amt=float(self._cp(i, 'motionamount', 1.0)),
+		rate, amt = self._rateAmt(i, motion)
+		fx = fx or self._effects()
+		return dict(motion=motion, rate=rate, amt=amt,
 					dist=float(self._cp(i, 'distance', 10.0)),
 					fov=float(self._cp(i, 'fov', 45.0)),
 					rot=self._rotAngle(i),
 					tgt=self._target(i, motion),
 					staticPos=self._staticPos(i),
-					shake=bool(self._cp(i, 'shake', False)),
-					shakeAmt=float(self._cp(i, 'shakeamount', 0.5)),
+					shake=fx['shake'], shakeAmt=fx['shakeAmt'], shakeSpeed=fx['shakeSpeed'],
 					axis=axisVec(self._cp(i, 'orbitaxis', 'y')),
-					orbitSpeed=float(self._cp(i, 'orbitspeed', 0.0)),
-					rollSpeed=float(self._cp(i, 'rollspeed', 0.0)),
-					shakeSpeed=float(self._cp(i, 'shakespeed', 1.0)),
 					axisOffset=float(self._cp(i, 'axisoffset', 2.5)),
 					theta=float(self._cp(i, 'theta', 0.0)),
 					phi=float(self._cp(i, 'phi', 15.0)))
@@ -1220,24 +1349,19 @@ class CameraRigBase:
 				pass
 		self._rotAcc = acc
 
-	def _computeCam(self, i, now, acts=None, dirs=None):
-		"""ブロック i の cams の 1 サンプル分 (CAM_CHANS の dict)"""
-		tau = 0.0
-		if acts and i < len(acts):
-			tau = max(0.0, now - float(acts[i]))
-		dirSign = float(dirs[i]) if dirs and i < len(dirs) else 1.0
+	def _computeCam(self, i, now, fx=None):
+		"""ブロック i の cams の 1 サンプル分 (CAM_CHANS の dict)。fx = 共通の Shake / DOF (_effects)"""
 		if self.is3d:
-			kw = self._cam3dArgs(i)
-			aperture = float(self._cp(i, 'aperture', 0.0))
-			dof = 1.0 if self._cp(i, 'dof', False) else 0.0
-			pos, tg, fv, roll = solve3d(t=now, tau=tau, dirSign=dirSign, **kw)
+			fx = fx or self._effects()
+			kw = self._cam3dArgs(i, fx)
+			pos, tg, fv, roll = solve3d(t=now, **kw)
 			ortho = max(kw['dist'], 1e-6)
 			focus = math.sqrt(sum((pos[k] - tg[k]) ** 2 for k in range(3)))
+			aperture, dof = fx['aperture'], fx['dof']
 		else:
-			x, y, w, rz = solve2d(str(self._cp(i, 'motion', '')), now,
-								  float(self._cp(i, 'motionspeed', 0.1)), float(self._cp(i, 'motionamount', 1.0)),
-								  float(self._cp(i, 'distance', 2.0)), self._rotAngle(i),
-								  tau, float(self._cp(i, 'rollspeed', 0.0)))
+			motion = str(self._cp(i, 'motion', ''))
+			rate, amt = self._rateAmt(i, motion)
+			x, y, w, rz = solve2d(motion, now, float(self._cp(i, 'distance', 2.0)), self._rotAngle(i), rate, amt)
 			pos, tg, fv, roll = [x, y, CAM2D_Z], [x, y, 0.0], 45.0, rz
 			ortho = w
 			focus = CAM2D_Z
@@ -1251,12 +1375,12 @@ class CameraRigBase:
 		"""Script CHOP「cams」: カメラ 1 台 = 1 サンプル"""
 		now = absTime.seconds
 		n = self._camCount()
-		st = self._readState()
 		self._stepRot(n, now)
+		fx = self._effects() if self.is3d else None
 		rows = []
 		for i in range(n):
 			try:
-				rows.append(self._computeCam(i, now, st['acts'], st['dirs']))
+				rows.append(self._computeCam(i, now, fx))
 			except Exception as e:
 				self._errOnce('cam%d' % i, 'camera %d failed to compute (further errors hidden): %r' % (i + 1, e))
 				d = defaultOut()
@@ -1472,7 +1596,7 @@ class CameraRigBase:
 			lst[lo], lst[hi] = lst[hi], lst[lo]
 		self._camSig = None                    # カメラ COMP のコメント (名前) を次の同期で付け直す
 		self._requestSync('cams')
-		self._applyTargetEnable()
+		self._applyEnable()
 		self._mirrorIndex()
 		self._writeState()
 		self._log('swapped camera blocks %d and %d' % (lo, hi))
@@ -1521,9 +1645,11 @@ class CameraRigBase:
 
 	# ------------------------------------------------------------------
 	# プリセットの JSON 書き出し / 読み込み (ページ Preset。apcmini_led と同じ形式)
-	#   {"format": "camera_rig_preset", "version": 5, "dim": "3d",
+	#   {"format": "camera_rig_preset", "version": 6, "dim": "3d",
 	#    "cameras": [{基本名: 値, ...}, ...], "groups": ["Group1", ...],
-	#    "switch": {par 名: 値}, "impact": {par 名: 値}}     Pulse と Swindex は含まない
+	#    "switch": {par 名: 値}, "impact": {par 名: 値}, "effects": {par 名: 値} (3D)}
+	#   Pulse・Swindex・モーションの見出し (hdr*) は含まない。version 5 以前のカメラは fixCamBlock で今の形に直し、
+	#   effects が無ければカメラごとの Shake / DOF から作る (effectsFromCams)
 	#   式 / バインドのパラメータは値の代わりに {"expr": "式"} / {"bind": "バインド先"} で書き、読み込みで式 / バインドに戻す。
 	#   値で書かれた項目を読み込むと、そのパラメータは定数 (Constant) になる
 	#   読み込みはファイルの内容での置き換え (ブロックの数もファイルに合わせる)。無い項目は変更しない。
@@ -1568,7 +1694,7 @@ class CameraRigBase:
 		blocks = [{} for _ in range(n)]
 		for p in self.ownerComp.customPars:
 			m = rx.match(p.name)
-			if not m or self._isPulse(p):
+			if not m or self._isPulse(p) or m.group(2).startswith('hdr'):
 				continue
 			i = int(m.group(1))
 			if i < n:
@@ -1599,11 +1725,13 @@ class CameraRigBase:
 				'  "cameras": [\n%s\n  ],\n'
 				'  "groups": %s,\n'
 				'  "switch": %s,\n'
-				'  "impact": %s\n'
+				'  "impact": %s,\n'
+				'  "effects": %s\n'
 				'}\n') % (PRESET_FORMAT, PRESET_VERSION, self.T, rows,
 						  json.dumps(groups, ensure_ascii=False),
 						  json.dumps(self._dumpPage(SWITCH_PAGE), ensure_ascii=False),
-						  json.dumps(self._dumpPage(IMPACT_PAGE), ensure_ascii=False))
+						  json.dumps(self._dumpPage(IMPACT_PAGE), ensure_ascii=False),
+						  json.dumps(self._dumpPage(EFFECTS_PAGE), ensure_ascii=False))
 		folder = os.path.dirname(path)
 		if folder:
 			os.makedirs(folder, exist_ok=True)
@@ -1678,7 +1806,12 @@ class CameraRigBase:
 		g = data.get('groups')
 		if g is not None and (not isinstance(g, list) or any(not isinstance(x, str) for x in g)):
 			raise ValueError('"groups" must be an array of strings: %s' % path)
-		for key in ('switch', 'impact'):
+		if (ver < 6 or data.get('effects') is None) and self.is3d and cams:
+			fx = effectsFromCams(cams)
+			if fx and data.get('effects') is None:
+				data['effects'] = fx
+				old = ver if old is None else old
+		for key in ('switch', 'impact', 'effects'):
 			v = data.get(key)
 			if v is not None and not isinstance(v, dict):
 				raise ValueError('"%s" must be an object: %s' % (key, path))
@@ -1712,8 +1845,8 @@ class CameraRigBase:
 				if p is None:
 					continue                      # 知らない名前 (廃止したパラメータ / 別の次元) は無視する
 				bad += 0 if self._loadPar(p, v) else 1
-		# 4) Switch / Impact
-		for key in ('switch', 'impact'):
+		# 4) Switch / Impact / Effects
+		for key in ('switch', 'impact', 'effects'):
 			for pname, v in (data.get(key) or {}).items():
 				if pname in PRESET_SKIP:
 					continue
@@ -1721,12 +1854,12 @@ class CameraRigBase:
 				if p is not None:
 					bad += 0 if self._loadPar(p, v) else 1
 		# 5) 同期は次のフレーム
-		self._applyTargetEnable()
+		self._applyEnable()
 		if cams is not None:
 			self._requestSync('cams')
 		if groups is not None:
 			self._requestSync('groups')
-		note = '' if old is None else '\n\n(loaded the %s part of a version %d file)' % (old, self.T.upper())
+		note = '' if old is None else '\n\n(converted from a version %d file)' % old
 		self._log('imported:', path, '(cameras %s / groups %s)%s' % (
 			len(cams) if cams is not None else '-', len(groups) if groups is not None else '-',
 			' (%d values could not be set)' % bad if bad else ''))
