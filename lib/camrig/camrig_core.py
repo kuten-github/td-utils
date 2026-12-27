@@ -43,7 +43,7 @@ import os
 import random
 import re
 
-CORE_VERSION = 5                 # このファイルの版 (camrig_setup が古い DAT を検出する)
+CORE_VERSION = 6                 # このファイルの版 (camrig_setup が古い DAT を検出する)
 TAU = math.pi * 2.0
 DIMS = ('3d', '2d')
 CAM_SEQ = 'Cam'                  # カメラの Sequence 名
@@ -59,7 +59,8 @@ NONE = '__none__'                # グループなしのメニューの項目名
 ROT_ORDER = 'zxy'
 CAM2D_Z = 10.0                   # 2D カメラの z (平行投影なので見え方には影響しない)
 DEF_EL = math.radians(15.0)      # 3D カメラの基準の仰角
-ROLL_MAX_DEG = 10.0              # Rotation Strength = 1 のときのロールの振れ幅 (度)
+ROT_RATE_DEG = 30.0              # Rotation Strength = 1 のときのロールの角速度 (度/秒)。一方向に足していく
+ROT_DT_MAX = 0.1                 # 1 回の cook で足す時間の上限 (秒。止まっていたあとに角度が跳ばないように)
 PRESET_FORMAT = 'camera_rig_preset'
 PRESET_VERSION = 5               # 5 = 3D / 2D のモジュールに分けた (dim を持つ)。4 以前のファイルは同じ次元の部分を読む
 PRESET_SKIP = ('Swindex',)       # 保存しない (読込で切り替えが起きる)
@@ -100,14 +101,15 @@ _RE_CAM_PAR = re.compile(r'^Cam(?:\d+name)?$')           # Sequence のヘッダ
 _RE_GROUP_PAR = re.compile(r'^Grp(?:\d+label)?$')        # グループの Sequence のヘッダー / ブロックの Label
 
 
-STATE_BASE = ('cam', 'prev', 'blend', 'group', 'count', 'impact', 'tx', 'ty', 'tz', 'theta', 'phi', 'speed')
+STATE_BASE = ('cam', 'prev', 'blend', 'group', 'count', 'impact', 'tx', 'ty', 'tz', 'rx', 'ry', 'rz', 'theta', 'phi', 'speed')
 
 
 def stateChans(dim):
 	"""state (out2) のチャンネル名。末尾に次元 (3d / 2d) を付ける (3D と 2D の out2 を Merge しても重ならないように)。
 	   cam / prev = 0 始まり (なし = -1)  blend = ブレンドの進み 0〜1  group = Active Group の番号  count = カメラの台数
 	   impact = インパクトのエンベロープ 0〜1
-	   tx ty tz = 出力カメラの位置  theta / phi = 注視点から見たカメラの向き (度。Fly-through の Theta / Phi と同じ規約:
+	   tx ty tz = 出力カメラの位置  rx ry rz = 出力カメラの回転 (度、-180〜180。ブレンドとインパクト込み。2D は rx / ry が常に 0)
+	   theta / phi = 注視点から見たカメラの向き (度。Fly-through の Theta / Phi と同じ規約:
 	   theta = ワールド Y 軸まわりの方位角で 0 = +Z 側、phi = 水平からの仰角。2D は +Z から見るので常に theta 0 / phi 0)
 	   speed = カメラの位置の速さ (単位/秒)。3D は viewspeed (視線の角速度 度/秒) も付く"""
 	base = STATE_BASE + (('viewspeed',) if dim == '3d' else ())
@@ -254,9 +256,11 @@ def impactSpinProgress(x, a, spinEase='smooth'):
 
 def solve3d(motion, t, speed, amt, dist, fov, rot, tgt, shake=False, shakeAmt=0.0,
 			tau=0.0, axis=(1.0, 0.0, 0.0), dirSign=1.0, orbitSpeed=0.0, rollSpeed=0.0,
-			shakeSpeed=1.0, axisOffset=2.5, theta=0.0, phi=15.0):
+			shakeSpeed=1.0, axisOffset=2.5, theta=0.0, phi=15.0, staticPos=None):
 	"""3D カメラ。戻り値: (位置 [x, y, z], 注視点 [x, y, z], fov (度), roll (度))
-	   t = 絶対時間 (秒)、speed = サイクル/秒、amt = 大きさ、rot = Rotation Strength、axis = Orbit の軸、
+	   t = 絶対時間 (秒)、speed = サイクル/秒、amt = 大きさ、axis = Orbit の軸、
+	   rot = Rotation Strength で足してきたロールの角度 (度。拡張が毎フレーム積み上げる)、
+	   staticPos = Static の固定位置 (ワールド座標。None なら注視点から Distance 離れた基準の位置)、
 	   theta / phi = Fly-through の端の向き (度)、orbitSpeed / rollSpeed = 度/秒 (tau / dirSign は互換のため残す)"""
 	if motion not in MOTION_SET_3D:
 		motion = '3d_static'
@@ -270,12 +274,12 @@ def solve3d(motion, t, speed, amt, dist, fov, rot, tgt, shake=False, shakeAmt=0.
 		k = max(0.2, 1.0 - 0.5 * amt * math.sin(u))
 		along = dist * k
 		fv = min(170.0, math.degrees(2.0 * math.atan(math.tan(math.radians(fov) * 0.5) / k)))
-	roll = 0.0
-	if motion != '3d_static' and rot != 0.0:
-		roll = rot * ROLL_MAX_DEG * math.sin(u + 1.3)
+	roll = float(rot)
 	ce = math.cos(el)
 	back = (math.sin(az) * ce, math.sin(el), math.cos(az) * ce)
 	pos = [tgt[k] + back[k] * along for k in range(3)]
+	if motion == '3d_static' and staticPos is not None:
+		pos = [float(staticPos[0]), float(staticPos[1]), float(staticPos[2])]
 	tg = [float(tgt[0]), float(tgt[1]), float(tgt[2])]
 	if motion == '3d_orbit':
 		a, e1 = axisBasis(axis, 1.0)
@@ -312,7 +316,8 @@ def solve3d(motion, t, speed, amt, dist, fov, rot, tgt, shake=False, shakeAmt=0.
 
 
 def solve2d(motion, t, speed, amt, width, rot, tau=0.0, rollSpeed=0.0):
-	"""2D カメラ。戻り値: (x, y, 見える範囲の幅 (Ortho Width), rz (度))"""
+	"""2D カメラ。戻り値: (x, y, 見える範囲の幅 (Ortho Width), rz (度))
+	   rot = Rotation Strength で足してきた回転の角度 (度。拡張が毎フレーム積み上げる)"""
 	if motion not in MOTION_SET_2D:
 		motion = '2d_static'
 	width = max(width, 1e-6)
@@ -332,8 +337,7 @@ def solve2d(motion, t, speed, amt, width, rot, tau=0.0, rollSpeed=0.0):
 		y = 0.1 * width * amt * Noise1(xn, 2)
 		w = width * (1.0 + 0.05 * amt * Noise1(xn, 3))
 		rz = 3.0 * amt * Noise1(xn, 4)
-	if motion != '2d_static' and rot != 0.0:
-		rz += rot * ROLL_MAX_DEG * math.sin(u + 0.7)
+	rz += rot
 	if rollSpeed:
 		rz += rollSpeed * t
 	return x, y, w, wrap180(rz)
@@ -467,6 +471,8 @@ class CameraRigBase:
 		self._camSig = None             # 前回のカメラの名前 (増減の検出用)
 		self._warned = set()
 		self._errSeen = set()
+		self._rotAcc = []               # カメラごとの Rotation Strength の積み上げ角 (度)
+		self._rotT = None               # 前回の積み上げの時刻 (秒)
 		self._snapKey = None
 		self._snapVal = None
 		self._jsonKey = {}              # 行 -> 最後に読んだ JSON の文字列 (acts / dirs のキャッシュ)
@@ -583,7 +589,7 @@ class CameraRigBase:
 		self._mirrorIndex()
 		self._applyTargetEnable()
 		self._writeState()
-		self._log('初期化: カメラ %d 台 / グループ %d 個' % (self._camCount(), len(self.groupNames)))
+		self._log('init: %d cameras / %d groups' % (self._camCount(), len(self.groupNames)))
 
 	def SyncAll(self):
 		"""グループとカメラを現在のパラメータに合わせ直す (今のカメラは変えない)"""
@@ -667,19 +673,24 @@ class CameraRigBase:
 		self._refreshSwapMenus()                 # 名前 / グループ / モーションの変更は _syncCams が早く抜けても反映する
 
 	def _applyTargetEnable(self):
-		"""3D: Target に合わせて Look At と Focus OP の enable を設定する (違うときだけ代入)"""
-		if not self.is3d:
-			return
+		"""カメラのパラメータの enable を設定する (違うときだけ代入)
+		   Static: Motion Speed / Motion Amount を無効 (3D は Distance も無効にし、Position を有効)
+		   3D: Target に合わせて Look At と Focus OP"""
 		try:
 			for i in range(self._camCount()):
-				useFocus = str(self._cp(i, 'target', 'lookat')) == 'focusop'
-				for base, want in (('lookatx', not useFocus), ('lookaty', not useFocus), ('lookatz', not useFocus),
-								   ('focusop', useFocus)):
+				static = str(self._cp(i, 'motion', '')) in ('3d_static', '2d_static')
+				wants = [('motionspeed', not static), ('motionamount', not static)]
+				if self.is3d:
+					useFocus = str(self._cp(i, 'target', 'lookat')) == 'focusop'
+					wants += [('lookatx', not useFocus), ('lookaty', not useFocus), ('lookatz', not useFocus),
+							 ('focusop', useFocus), ('distance', not static),
+							 ('positionx', static), ('positiony', static), ('positionz', static)]
+				for base, want in wants:
 					p = self._camPar(i, base)
 					if p is not None and bool(p.enable) != want:
 						p.enable = want
 		except Exception as e:
-			self._errOnce('targetenable', 'Target の enable を設定できません (以降は表示しません): %r' % e)
+			self._errOnce('targetenable', 'cannot set parameter enable (further errors hidden): %r' % e)
 
 	def _presetCall(self, fn):
 		"""Export / Import JSON を実行し、結果をポップアップと Textport に出す (失敗しても理由をポップアップで出す)"""
@@ -687,7 +698,7 @@ class CameraRigBase:
 			msg = fn()
 		except Exception as e:
 			self._log('preset failed:', e)
-			self._popup('Preset の処理に失敗しました。\n\n%s' % e)
+			self._popup('Preset failed.\n\n%s' % e)
 			return
 		if msg:
 			self._popup(msg)
@@ -696,7 +707,7 @@ class CameraRigBase:
 		try:
 			ui.messageBox(self.TITLE, msg)
 		except Exception as e:
-			self._log('ポップアップを出せません:', repr(e))
+			self._log('cannot show popup:', repr(e))
 
 	# ------------------------------------------------------------------
 	# グループ (メニューの項目: NONE + グループ名。個数が同じときの名前の変更は添字で対応させる)
@@ -758,7 +769,7 @@ class CameraRigBase:
 		if not initial and new == old:
 			return
 		if len(set(new)) != len(new):
-			self._warnOnce('dupgroup:' + '|'.join(new), 'グループ名が重複しています (最初のものだけが使われます): %s' % ', '.join(new))
+			self._warnOnce('dupgroup:' + '|'.join(new), 'duplicate group names (only the first is used): %s' % ', '.join(new))
 		renames = {}
 		if not initial and len(old) == len(new):
 			renames = {o: n for o, n in zip(old, new) if o != n and o}
@@ -781,7 +792,7 @@ class CameraRigBase:
 		for p, v in items:
 			self._setMenu(p, names, labels, v)
 		if renames:
-			self._log('グループ名の変更を反映しました: %s' % ', '.join('%s -> %s' % kv for kv in renames.items()))
+			self._log('group renamed: %s' % ', '.join('%s -> %s' % kv for kv in renames.items()))
 		self._writeState()
 
 	def _applyCamGroupMenus(self):
@@ -848,7 +859,7 @@ class CameraRigBase:
 		for pname, ch in CAM_EXPR_MAP:
 			p = getattr(par, pname, None)
 			if p is None:
-				self._warnOnce('nopar:' + pname, 'Camera COMP にパラメータ %s が見つかりません' % pname)
+				self._warnOnce('nopar:' + pname, 'Camera COMP has no parameter %s' % pname)
 				continue
 			e = "parent().op('%s')['%s'][%d]" % (chop, ch, idx)
 			if p.mode != ParMode.EXPRESSION or p.expr != e:
@@ -860,7 +871,7 @@ class CameraRigBase:
 				if p.eval() != ROT_ORDER:
 					p.val = ROT_ORDER
 			else:
-				self._warnOnce('rord', 'rord のメニューに %s がありません: %s' % (ROT_ORDER, list(p.menuNames)))
+				self._warnOnce('rord', 'rord menu has no %s: %s' % (ROT_ORDER, list(p.menuNames)))
 		p = getattr(par, 'projection', None)
 		if p is not None:
 			names = list(p.menuNames)
@@ -872,7 +883,7 @@ class CameraRigBase:
 				if p.eval() != want[0]:
 					p.val = want[0]
 			else:
-				self._warnOnce('proj', 'projection のメニューに投影法が見つかりません: %s' % names)
+				self._warnOnce('proj', 'projection menu has no matching projection: %s' % names)
 
 	def _syncCams(self, initial=False):
 		"""Sequence Cam のブロックの数・名前に合わせて cam<T>_<n> を作る / 消す。今のカメラが消えたら付け替える"""
@@ -912,7 +923,7 @@ class CameraRigBase:
 			c = self._candidates()
 			lost = st['cur']
 			st.update(cur=c[0] if c else 0, prev=0, start=now, time=0.0, snap=None)
-			self._log('カメラ %d が無くなったので %s にしました' % (lost, st['cur'] or '(なし)'))
+			self._log('camera %d was removed, switched to %s' % (lost, st['cur'] or '(none)'))
 		elif st['cur'] == 0:
 			c = self._candidates()
 			if c:
@@ -938,7 +949,7 @@ class CameraRigBase:
 		cands = self._candidates()
 		if not cands:
 			self._warnOnce('nocand:' + self._activeGroup(),
-						   'Active Group「%s」に入っているカメラがありません (Update は何もしません)' % (self._activeGroup() or '(none)'))
+						   'Active Group "%s" has no cameras (Update does nothing)' % (self._activeGroup() or '(none)'))
 			return
 		cur = self.state['cur']
 		order = str(self._val('Sworder', 'asc'))
@@ -974,7 +985,7 @@ class CameraRigBase:
 		if 1 <= v <= self._camCount():
 			self.Switch(v)
 		else:
-			self._log('Index %d は無視しました (そのブロックのカメラがありません)' % (v - 1))
+			self._log('Index %d ignored (no camera in that block)' % (v - 1))
 			self._mirrorIndex()
 
 	def _mirrorIndex(self):
@@ -1022,7 +1033,7 @@ class CameraRigBase:
 			if o is not None:
 				return {k: float(o[k]) for k in BLEND_KEYS}
 		except Exception as e:
-			self._errOnce('capture', 'ブレンド結果を取れません (outs の値を使います): %r' % e)
+			self._errOnce('capture', 'cannot capture blend result (using outs values): %r' % e)
 		outs = self.ownerComp.op('outs')
 		if outs is None or outs.numSamples < 1:
 			return None
@@ -1089,7 +1100,7 @@ class CameraRigBase:
 				v = str(p.eval())
 				self._setMenu(p, names, labs, v if v in names else names[min(k, len(names) - 1)])
 		except Exception as e:
-			self._errOnce('swapmenu', 'Swap A / B のメニューを更新できません (以降は表示しません): %r' % e)
+			self._errOnce('swapmenu', 'cannot update Swap A / B menus (further errors hidden): %r' % e)
 
 	def _readState(self):
 		"""rig_state から状態を読む (毎フレーム呼ばれる)。読めなければ空の状態"""
@@ -1122,7 +1133,7 @@ class CameraRigBase:
 						self._jsonVal[key] = json.loads(s)
 					out[key] = self._jsonVal[key]
 		except Exception as e:
-			self._errOnce('readstate', 'rig_state を読めません: %r' % e)
+			self._errOnce('readstate', 'cannot read rig_state: %r' % e)
 		return out
 
 	# ------------------------------------------------------------------
@@ -1162,9 +1173,9 @@ class CameraRigBase:
 					return self._xform(m, (float(c[0]), float(c[1]), float(c[2])))
 				return self._xform(m, (0.0, 0.0, 0.0))
 		except Exception as e:
-			self._warnOnce('focusexc:' + o.path, 'Focus OP %s の中心を取れません (Look At を使います): %r' % (o.path, e))
+			self._warnOnce('focusexc:' + o.path, 'cannot get center of Focus OP %s (using Look At): %r' % (o.path, e))
 			return None
-		self._warnOnce('focusfam:' + o.path, 'Focus OP %s (%s) は未対応です (SOP / POP / Geometry COMP のみ)。Look At を使います' % (o.path, o.family))
+		self._warnOnce('focusfam:' + o.path, 'Focus OP %s (%s) is not supported (SOP / POP / Geometry COMP only), using Look At' % (o.path, o.family))
 		return None
 
 	def _cam3dArgs(self, i):
@@ -1175,8 +1186,9 @@ class CameraRigBase:
 					amt=float(self._cp(i, 'motionamount', 1.0)),
 					dist=float(self._cp(i, 'distance', 10.0)),
 					fov=float(self._cp(i, 'fov', 45.0)),
-					rot=float(self._cp(i, 'rotstrength', 0.0)),
+					rot=self._rotAngle(i),
 					tgt=self._target(i, motion),
+					staticPos=self._staticPos(i),
 					shake=bool(self._cp(i, 'shake', False)),
 					shakeAmt=float(self._cp(i, 'shakeamount', 0.5)),
 					axis=axisVec(self._cp(i, 'orbitaxis', 'y')),
@@ -1186,6 +1198,27 @@ class CameraRigBase:
 					axisOffset=float(self._cp(i, 'axisoffset', 2.5)),
 					theta=float(self._cp(i, 'theta', 0.0)),
 					phi=float(self._cp(i, 'phi', 15.0)))
+
+	def _staticPos(self, i):
+		"""3D: Static の固定位置 (Position)。Position が無い古いブロックは None (基準の位置を使う)"""
+		if self._camPar(i, 'positionx') is None:
+			return None
+		return (float(self._cp(i, 'positionx', 0.0)), float(self._cp(i, 'positiony', 0.0)), float(self._cp(i, 'positionz', 0.0)))
+
+	def _rotAngle(self, i):
+		return self._rotAcc[i] if i < len(self._rotAcc) else 0.0
+
+	def _stepRot(self, n, now):
+		"""Rotation Strength の角度を一方向に積み上げる (角速度 = Strength x ROT_RATE_DEG 度/秒)"""
+		dt = 0.0 if self._rotT is None else min(max(now - self._rotT, 0.0), ROT_DT_MAX)
+		self._rotT = now
+		acc = self._rotAcc[:n] + [0.0] * max(0, n - len(self._rotAcc))
+		for i in range(n):
+			try:
+				acc[i] = wrap180(acc[i] + float(self._cp(i, 'rotstrength', 0.0)) * ROT_RATE_DEG * dt)
+			except Exception:
+				pass
+		self._rotAcc = acc
 
 	def _computeCam(self, i, now, acts=None, dirs=None):
 		"""ブロック i の cams の 1 サンプル分 (CAM_CHANS の dict)"""
@@ -1203,7 +1236,7 @@ class CameraRigBase:
 		else:
 			x, y, w, rz = solve2d(str(self._cp(i, 'motion', '')), now,
 								  float(self._cp(i, 'motionspeed', 0.1)), float(self._cp(i, 'motionamount', 1.0)),
-								  float(self._cp(i, 'distance', 2.0)), float(self._cp(i, 'rotstrength', 0.0)),
+								  float(self._cp(i, 'distance', 2.0)), self._rotAngle(i),
 								  tau, float(self._cp(i, 'rollspeed', 0.0)))
 			pos, tg, fv, roll = [x, y, CAM2D_Z], [x, y, 0.0], 45.0, rz
 			ortho = w
@@ -1219,12 +1252,13 @@ class CameraRigBase:
 		now = absTime.seconds
 		n = self._camCount()
 		st = self._readState()
+		self._stepRot(n, now)
 		rows = []
 		for i in range(n):
 			try:
 				rows.append(self._computeCam(i, now, st['acts'], st['dirs']))
 			except Exception as e:
-				self._errOnce('cam%d' % i, 'カメラ %d の計算に失敗しました (以降は表示しません): %r' % (i + 1, e))
+				self._errOnce('cam%d' % i, 'camera %d failed to compute (further errors hidden): %r' % (i + 1, e))
 				d = defaultOut()
 				d.update(valid=0.0)
 				rows.append(d)
@@ -1287,7 +1321,7 @@ class CameraRigBase:
 		try:
 			row = self._outFor(now, self.ownerComp.op('cams'))
 		except Exception as e:
-			self._errOnce('outs', 'outs の計算に失敗しました (以降は表示しません): %r' % e)
+			self._errOnce('outs', 'outs failed to compute (further errors hidden): %r' % e)
 			row = defaultOut()
 		scriptOp.clear()
 		scriptOp.numSamples = 1
@@ -1304,13 +1338,13 @@ class CameraRigBase:
 		try:
 			vals.update(self._posInfo(now))
 		except Exception as e:
-			self._errOnce('posinfo', '位置 / 向き / 速さの計算に失敗しました (以降は表示しません): %r' % e)
-			vals.update(tx=0.0, ty=0.0, tz=0.0, theta=0.0, phi=0.0, speed=0.0)
+			self._errOnce('posinfo', 'position / direction / speed failed to compute (further errors hidden): %r' % e)
+			vals.update(tx=0.0, ty=0.0, tz=0.0, rx=0.0, ry=0.0, rz=0.0, theta=0.0, phi=0.0, speed=0.0)
 		if self.is3d:
 			try:
 				vals['viewspeed'] = self._viewSpeed(now)
 			except Exception as e:
-				self._errOnce('viewspeed', 'viewspeed の計算に失敗しました (以降は表示しません): %r' % e)
+				self._errOnce('viewspeed', 'viewspeed failed to compute (further errors hidden): %r' % e)
 				vals['viewspeed'] = 0.0
 		scriptOp.clear()
 		scriptOp.numSamples = 1
@@ -1318,11 +1352,11 @@ class CameraRigBase:
 			scriptOp.appendChan(name)[0] = float(vals[base])
 
 	def _posInfo(self, now):
-		"""出力 (outs) のカメラの位置・注視点から見た向き (theta / phi)・位置の速さ (前フレームとの差分。同じ時刻なら前回の値)"""
+		"""出力 (outs) のカメラの位置・回転・注視点から見た向き (theta / phi)・位置の速さ (前フレームとの差分。同じ時刻なら前回の値)"""
 		outs = self.ownerComp.op('outs')
 		if outs is None or outs.numSamples < 1:
-			return dict(tx=0.0, ty=0.0, tz=0.0, theta=0.0, phi=0.0, speed=self._lastSpeed)
-		v = {k: float(outs[k][0]) for k in ('tx', 'ty', 'tz', 'tgtx', 'tgty', 'tgtz')}
+			return dict(tx=0.0, ty=0.0, tz=0.0, rx=0.0, ry=0.0, rz=0.0, theta=0.0, phi=0.0, speed=self._lastSpeed)
+		v = {k: float(outs[k][0]) for k in ('tx', 'ty', 'tz', 'rx', 'ry', 'rz', 'tgtx', 'tgty', 'tgtz')}
 		pos = (v['tx'], v['ty'], v['tz'])
 		theta, phi = viewAngles(pos, (v['tgtx'], v['tgty'], v['tgtz']))
 		if self._prevPos is None:
@@ -1332,7 +1366,8 @@ class CameraRigBase:
 			if dt > 1e-9:
 				self._lastSpeed = math.sqrt(sum((a - b) ** 2 for a, b in zip(pos, self._prevPos))) / dt
 				self._prevPos, self._prevPosT = pos, now
-		return dict(tx=pos[0], ty=pos[1], tz=pos[2], theta=theta, phi=phi, speed=self._lastSpeed)
+		return dict(tx=pos[0], ty=pos[1], tz=pos[2], rx=wrap180(v['rx']), ry=wrap180(v['ry']), rz=wrap180(v['rz']),
+					theta=theta, phi=phi, speed=self._lastSpeed)
 
 	# ------------------------------------------------------------------
 	# インパクト (状態は拡張のメモリ self.impact)
@@ -1417,16 +1452,16 @@ class CameraRigBase:
 			a = int(self._val('Reordera', 0) if a is None else a)
 			b = int(self._val('Reorderb', 1) if b is None else b)
 		except Exception:
-			self._log('Swap: Active Group にカメラがありません')
+			self._log('Swap: Active Group has no cameras')
 			return
 		if a == b or not (0 <= a < n and 0 <= b < n):
-			self._log('Swap: ブロック %d と %d は入れ替えられません (カメラは 0〜%d)' % (a, b, n - 1))
+			self._log('Swap: cannot swap blocks %d and %d (cameras are 0-%d)' % (a, b, n - 1))
 			return
 		lo, hi = sorted((a, b))
 		try:
 			getattr(self.ownerComp.seq, CAM_SEQ).reorderBlocks(hi, lo)
 		except Exception as e:
-			self._log('Swap に失敗しました:', repr(e))
+			self._log('Swap failed:', repr(e))
 			return
 		m = {lo + 1: hi + 1, hi + 1: lo + 1}
 		st = self.state
@@ -1440,7 +1475,7 @@ class CameraRigBase:
 		self._applyTargetEnable()
 		self._mirrorIndex()
 		self._writeState()
-		self._log('カメラのブロック %d と %d を入れ替えました' % (lo, hi))
+		self._log('swapped camera blocks %d and %d' % (lo, hi))
 
 	def _tickEvents(self, now):
 		"""_frameEvents を 1 フレームに 1 回だけ実行する (outs と state の両方から呼ぶ)"""
@@ -1453,7 +1488,7 @@ class CameraRigBase:
 		try:
 			self._frameEvents(now)
 		except Exception as e:
-			self._errOnce('events', '毎フレームのイベントの検出に失敗しました (以降は表示しません): %r' % e)
+			self._errOnce('events', 'per-frame event check failed (further errors hidden): %r' % e)
 
 	def _frameEvents(self, now):
 		"""Impswitchpeak: いちばん引いた瞬間に Update (ブレンド 0)。Update は次のフレームに回す"""
@@ -1487,8 +1522,10 @@ class CameraRigBase:
 	# ------------------------------------------------------------------
 	# プリセットの JSON 書き出し / 読み込み (ページ Preset。apcmini_led と同じ形式)
 	#   {"format": "camera_rig_preset", "version": 5, "dim": "3d",
-	#    "cameras": [{基本名: 値, ...}, ...], "groups": ["Intro", ...],
+	#    "cameras": [{基本名: 値, ...}, ...], "groups": ["Group1", ...],
 	#    "switch": {par 名: 値}, "impact": {par 名: 値}}     Pulse と Swindex は含まない
+	#   式 / バインドのパラメータは値の代わりに {"expr": "式"} / {"bind": "バインド先"} で書き、読み込みで式 / バインドに戻す。
+	#   値で書かれた項目を読み込むと、そのパラメータは定数 (Constant) になる
 	#   読み込みはファイルの内容での置き換え (ブロックの数もファイルに合わせる)。無い項目は変更しない。
 	#   全部の検証が通ってからパラメータを書き換える。version 4 以前 (3D / 2D が 1 つの camera_rig) は同じ次元の部分を読む
 	# ------------------------------------------------------------------
@@ -1510,7 +1547,13 @@ class CameraRigBase:
 		return str(v)
 
 	def _dumpPar(self, p):
-		"""OP / 文字列系は式を含まない定数の文字列 (p.val)、それ以外は評価した値"""
+		"""式なら {"expr": 式}、バインドなら {"bind": バインド先}。定数は OP / 文字列系は p.val の文字列、それ以外は評価した値
+		   (Export モード = CHOP から書き込まれている値は、評価した値を定数として書く)"""
+		mode = p.mode
+		if mode == ParMode.EXPRESSION and p.expr:
+			return {'expr': p.expr}
+		if mode == ParMode.BIND and p.bindExpr:
+			return {'bind': p.bindExpr}
 		if p.style in ('OP', 'COMP', 'TOP', 'CHOP', 'SOP', 'POP', 'DAT', 'MAT', 'Str', 'StrMenu', 'File', 'Folder', 'Python'):
 			return self._toJson(p.val if p.val is not None else '')
 		return self._toJson(p.eval())
@@ -1567,11 +1610,25 @@ class CameraRigBase:
 		with open(path, 'w', encoding='utf-8') as f:
 			f.write(text)
 		self._log('exported:', path)
-		return 'JSON を書き出しました。\n\n%s' % path
+		return 'JSON exported.\n\n%s' % path
 
 	def _loadPar(self, p, v):
-		"""パラメータ p に値 v を入れる。入れられなければ False"""
+		"""パラメータ p に値 v を入れる。v = {"expr": 式} / {"bind": バインド先} なら式 / バインドにする。
+		   値なら定数にする。入れられなければ False"""
 		if self._isPulse(p):
+			return False
+		if isinstance(v, dict):
+			try:
+				if 'expr' in v:
+					p.expr = str(v['expr'])
+					p.mode = ParMode.EXPRESSION
+					return True
+				if 'bind' in v:
+					p.bindExpr = str(v['bind'])
+					p.mode = ParMode.BIND
+					return True
+			except Exception:
+				pass
 			return False
 		try:
 			if p.style in ('Menu', 'StrMenu'):
@@ -1586,6 +1643,8 @@ class CameraRigBase:
 				p.val = float(v)
 			else:
 				p.val = '' if v is None else str(v)
+			if p.mode != ParMode.CONSTANT:
+				p.mode = ParMode.CONSTANT
 			return True
 		except Exception:
 			return False
@@ -1612,7 +1671,7 @@ class CameraRigBase:
 		else:
 			dim = data.get('dim')
 			if dim != self.T:
-				raise ValueError('このファイルは %s 用です (このモジュールは %s): %s' % (dim, self.T.upper(), path))
+				raise ValueError('this file is for %s (this module is %s): %s' % (dim, self.T.upper(), path))
 		cams = data.get('cameras')
 		if cams is not None and (not isinstance(cams, list) or any(not isinstance(b, dict) for b in cams)):
 			raise ValueError('"cameras" must be an array of objects: %s' % path)
@@ -1667,12 +1726,12 @@ class CameraRigBase:
 			self._requestSync('cams')
 		if groups is not None:
 			self._requestSync('groups')
-		note = '' if old is None else '\n\n(version %d のファイルから %s の部分を読み込みました)' % (old, self.T.upper())
+		note = '' if old is None else '\n\n(loaded the %s part of a version %d file)' % (old, self.T.upper())
 		self._log('imported:', path, '(cameras %s / groups %s)%s' % (
 			len(cams) if cams is not None else '-', len(groups) if groups is not None else '-',
-			' (入れられなかった値 %d 個)' % bad if bad else ''))
-		return 'JSON を読み込みました。\n\n%s%s%s' % (
-			path, note, '\n\n入れられなかった値: %d 個 (Textport を確認してください)' % bad if bad else '')
+			' (%d values could not be set)' % bad if bad else ''))
+		return 'JSON imported.\n\n%s%s%s' % (
+			path, note, '\n\nvalues not set: %d (see Textport)' % bad if bad else '')
 
 	# ------------------------------------------------------------------
 	# レンダーの対象 (Render TOP の geometry / lights の式から呼ばれる)
@@ -1697,7 +1756,7 @@ class CameraRigBase:
 			if not found and up is not None and not tok.startswith('/'):
 				found = up.ops(tok)
 			if not found:
-				self._warnOnce('renderop:%s:%s' % (parName, tok), '%s の %s が見つかりません (無視します)' % (parName, tok))
+				self._warnOnce('renderop:%s:%s' % (parName, tok), '%s: %s not found (ignored)' % (parName, tok))
 			for o in found:
 				if o.path not in out:
 					out.append(o.path)
@@ -1715,7 +1774,7 @@ class CameraRigBase:
 		cam = self.ownerComp.op(self._outCamName())
 		outs = self.ownerComp.op('outs')
 		if cam is None or outs is None:
-			self._log('%s か outs がありません' % self._outCamName())
+			self._log('%s or outs is missing' % self._outCamName())
 			return
 		try:
 			m = cam.worldTransform
@@ -1726,7 +1785,7 @@ class CameraRigBase:
 			u = [float(p2.x - p0.x), float(p2.y - p0.y), float(p2.z - p0.z)]
 			v = {k: float(outs[k][0]) for k in ('tx', 'ty', 'tz', 'tgtx', 'tgty', 'tgtz', 'roll')}
 		except Exception as e:
-			self._log('CheckRotation を実行できません:', repr(e))
+			self._log('cannot run CheckRotation:', repr(e))
 			return
 
 		def norm(a):
@@ -1740,13 +1799,13 @@ class CameraRigBase:
 		u = norm(u)
 		ef = norm([v['tgtx'] - v['tx'], v['tgty'] - v['ty'], v['tgtz'] - v['tz']])
 		self._log('rord = %s (ROT_ORDER = %s)' % (cam.par.rord.eval(), ROT_ORDER))
-		print('  視線の向き: カメラの向き . 注視点の向き = %.4f (1 に近ければ正しい)' % dot(f, ef))
+		print('  view dir: camera forward . target dir = %.4f (close to 1 = OK)' % dot(f, ef))
 		if abs(v['roll']) < 0.01:
 			eu = [0.0, 1.0, 0.0]
 			d = dot(eu, ef)
 			eu = norm([eu[k] - ef[k] * d for k in range(3)])
-			print('  上方向 (roll = 0 のとき): カメラの上 . 期待する上 = %.4f (1 に近ければ正しい)' % dot(u, eu))
+			print('  up (roll = 0): camera up . expected up = %.4f (close to 1 = OK)' % dot(u, eu))
 		else:
-			print('  roll が 0 ではないので上方向の確認は省略しました (今の roll = %.2f)' % v['roll'])
+			print('  up check skipped because roll is not 0 (roll = %.2f)' % v['roll'])
 		if dot(f, ef) < 0.999:
-			print('  向きがずれています。camrig_core.py の ROT_ORDER を "yxz" にして Re-Init Extensions してください')
+			print('  direction is off: set ROT_ORDER in camrig_core.py to "yxz" and Re-Init Extensions')

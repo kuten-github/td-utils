@@ -12,7 +12,7 @@ camrig_setup - camera_rig_3d / camera_rig_2d のセットアップ (td-utils/lib
 
 作るもの
   1) ページ  Cameras : Sequence「Cam」(1 ブロック = カメラ 1 台)
-			 Groups  : Sequence「Grp」(1 ブロック = グループ 1 つ。初期は Intro / Buildup / Drop / Break)
+			 Groups  : Sequence「Grp」(1 ブロック = グループ 1 つ。初期は Group1 / Group2 / Group3 / Group4)
 			 Switch  : Swgroup / Sworder / Swupdate / Swindex / Swblendtime / Swblendease
 			 Impact  : Impact (Pulse) / Imp*
 			 Render  : Rendergeo / Renderlights (3D) / Resolution / Bgcolor / Dofquality / Dofmaxradius (3D)
@@ -28,12 +28,13 @@ import re
 import traceback
 
 SETUP_VERSION = 1
-INITIAL_GROUPS = ('Intro', 'Buildup', 'Drop', 'Break')
+INITIAL_GROUPS = ('Group1', 'Group2', 'Group3', 'Group4')
 INITIAL_CAM = {
-	'3d': {'name': 'cam3d_1', 'group': 'Intro', 'motion': '3d_orbit', 'motionspeed': 0.1, 'motionamount': 1.0, 'distance': 10.0},
-	'2d': {'name': 'cam2d_1', 'group': 'Intro', 'motion': '2d_float', 'motionspeed': 0.1, 'motionamount': 1.0, 'distance': 2.0},
+	'3d': {'name': 'cam3d_1', 'group': 'Group1', 'motion': '3d_orbit', 'motionspeed': 0.1, 'motionamount': 1.0, 'distance': 10.0},
+	'2d': {'name': 'cam2d_1', 'group': 'Group1', 'motion': '2d_float', 'motionspeed': 0.1, 'motionamount': 1.0, 'distance': 2.0},
 }
-CAM_BLOCK_SIZE = {'3d': 22, '2d': 8}     # Cam の 1 ブロックのパラメータ組 (ParGroup) の数
+CAM_BLOCK_SIZE = {'3d': 23, '2d': 8}     # Cam の 1 ブロックのパラメータ組 (ParGroup) の数
+STATIC_POS = (0.0, 2.5, 10.0)             # Static の Position の初期値 (前の Static の基準の位置に近い)
 APERTURE_SCALE = 0.01                    # ぼけの強さ = Aperture x DOF x APERTURE_SCALE
 
 # --- パラメータの並び・セクション・ラベル (2026-12-13 の VISTA_SCENE/camera_rig の手直しに合わせる) ---
@@ -47,7 +48,7 @@ CAM_LABEL = {'Cam': 'Cameras {D}', 'Grp': 'Groups {D}'}   # Sequence のヘッ�
 # Cam のブロック: (基本名, ラベル, セクション)。この順に作る
 CAM_LAYOUT = {
 	'3d': (('name', 'Name', False), ('group', 'Group', False), ('motion', 'Motion', False),
-		   ('motionspeed', 'Motion Speed (cycle/s)', False), ('motionamount', 'Motion Amount', False),
+		   ('position', 'Position (Static)', False), ('motionspeed', 'Motion Speed (cycle/s)', False), ('motionamount', 'Motion Amount', False),
 		   ('rotstrength', 'Rotation Strength', False), ('target', 'Target', False), ('lookat', 'Look At', False),
 		   ('focusop', 'Focus OP (SOP / POP / Geometry COMP)', False), ('fov', 'FOV (deg)', False),
 		   ('distance', 'Distance', False),
@@ -77,7 +78,7 @@ PAGE_LAYOUT = {
 			   ('Impresetease', 'Reset Ease {D}', False)),
 	'Render': (('Resolution', 'Resolution', False), ('Bgcolor', 'Background', False),
 			   ('Dofquality', 'DOF Quality (samples)', False), ('Dofmaxradius', 'DOF Max Radius', False),
-			   ('Rendergeo', 'Geometry {D} (null = preview)', False), ('Renderlights', 'Lights {D} (パス・空白区切り)', False)),
+			   ('Rendergeo', 'Geometry {D} (null = preview)', False), ('Renderlights', 'Lights {D} (paths, space separated)', False)),
 	'Control': (('Rebuildcams', 'Rebuild Cameras', False), ('Checkrotation', 'Check Rotation', False),
 				('Activegroup', 'Active Group', True),
 				('Reordera', 'Swap A', False), ('Reorderb', 'Swap B', False),
@@ -183,7 +184,7 @@ def onTableChange(dat):
 	except Exception as e:
 		if not _warned:
 			_warned.append(1)
-			print('[@@TITLE@@] @@NAME@@: @@METHOD@@ の例外 (以降は表示しません):', repr(e))
+			print('[@@TITLE@@] @@NAME@@: @@METHOD@@ raised (further errors hidden):', repr(e))
 	return
 
 def onRowChange(dat, rows):
@@ -270,12 +271,12 @@ class _Builder:
 		self.added = []
 		core = comp.op('camrig_core')
 		if core is None:
-			raise ValueError('[camrig_setup] Text DAT「camrig_core」が %s の中にありません (File = camrig_core.py)' % comp.path)
+			raise ValueError('[camrig_setup] Text DAT "camrig_core" not found in %s (File = camrig_core.py)' % comp.path)
 		self.M = core.module
-		if getattr(self.M, 'CORE_VERSION', 0) < 5:
-			raise ValueError('[camrig_setup] camrig_core の中身が古いままです。File ページで Reload File を押してから、もう一度実行してください')
+		if getattr(self.M, 'CORE_VERSION', 0) < 6:
+			raise ValueError('[camrig_setup] camrig_core is out of date. Press Reload File on its File page, then run again')
 		if comp.op(extName) is None:
-			raise ValueError('[camrig_setup] 拡張の Text DAT「%s」が %s の中にありません' % (extName, comp.path))
+			raise ValueError('[camrig_setup] extension Text DAT "%s" not found in %s' % (extName, comp.path))
 		self.pages = {p.name: p for p in comp.customPages}
 
 	def log(self, *msg):
@@ -336,7 +337,7 @@ class _Builder:
 	def setv(self, name, value):
 		p = getattr(self.comp.par, name, None)
 		if p is None:
-			self.log('パラメータ %s が見つかりません (値を設定できません)' % name)
+			self.log('parameter %s not found (value not set)' % name)
 			return
 		p.val = value
 
@@ -364,6 +365,10 @@ class _Builder:
 			else:
 				self.addFloat(pg, 'Distance', 'Distance', 2.0, lo=0.001, normMax=20.0)
 
+		def position():
+			for p, v in zip(pg.appendXYZ('Position', label='Position (Static)'), STATIC_POS):
+				self.setDefault(p, v)
+
 		make = {
 			'name': name,
 			'group': lambda: self.addMenu(pg, 'Group', 'Group', gn, gl, M.NONE),
@@ -373,6 +378,7 @@ class _Builder:
 			'rotstrength': lambda: self.addFloat(pg, 'Rotstrength', 'Rotation Strength', 0.0, lo=0.0, normMax=2.0),
 			'target': lambda: self.addMenu(pg, 'Target', 'Target', ['lookat', 'focusop'], ['Look At', 'Focus OP'], 'lookat'),
 			'lookat': lambda: pg.appendXYZ('Lookat', label='Look At'),
+			'position': position,
 			'focusop': lambda: pg.appendOP('Focusop', label='Focus OP'),
 			'fov': lambda: self.addFloat(pg, 'Fov', 'FOV (deg)', 45.0, lo=1.0, hi=170.0, normMin=10.0, normMax=120.0),
 			'distance': distance,
@@ -399,7 +405,7 @@ class _Builder:
 			try:
 				bs = int(getattr(self.comp.seq, seqName).blockSize)
 				if bs != blockSize:
-					self.log('!!! 警告: Sequence %s の Block Size が %d です (今の設計は %d)。rebuild=True で作り直してください' % (seqName, bs, blockSize))
+					self.log('!!! WARNING: Sequence %s Block Size is %d (expected %d). Run with rebuild=True' % (seqName, bs, blockSize))
 			except Exception:
 				pass
 			return
@@ -413,7 +419,7 @@ class _Builder:
 			for key, v in INITIAL_CAM[self.dim].items():
 				self.setv('%s0%s' % (seqName, key), v)
 			self.added.append(seqName)
-			self.log('Sequence %s を作りました' % seqName)
+			self.log('created Sequence %s' % seqName)
 			self.log('  ', ', '.join(p.name for p in self.comp.customPars if p.name.startswith(seqName + '0')))
 		except Exception as e:
 			print(traceback.format_exc())
@@ -422,7 +428,7 @@ class _Builder:
 				self.pages.pop(self.camPage, None)
 			except Exception:
 				print(traceback.format_exc())
-			raise RuntimeError('%s の作成に失敗しました (作りかけは片付けました): %r' % (seqName, e))
+			raise RuntimeError('failed to create %s (partial pars removed): %r' % (seqName, e))
 
 	def buildGroupSeq(self):
 		seqName = self.M.GRP_SEQ
@@ -439,10 +445,10 @@ class _Builder:
 			for i, name in enumerate(INITIAL_GROUPS):
 				self.setv('%s%dlabel' % (seqName, i), name)
 			self.added.append(seqName)
-			self.log('Sequence %s を作りました (%d ブロック)' % (seqName, len(INITIAL_GROUPS)))
+			self.log('created Sequence %s (%d blocks)' % (seqName, len(INITIAL_GROUPS)))
 		except Exception as e:
 			print(traceback.format_exc())
-			raise RuntimeError('%s の作成に失敗しました (rebuild=True でやり直してください): %r' % (seqName, e))
+			raise RuntimeError('failed to create %s (retry with rebuild=True): %r' % (seqName, e))
 
 	def buildSwitch(self):
 		M = self.M
@@ -458,7 +464,7 @@ class _Builder:
 			pg.appendPulse('Swupdate', label='Update')
 			self.added.append('Swupdate')
 		if not self.exists('Swindex'):
-			p = pg.appendInt('Swindex', label='Index (0 始まり。0 = 1 台目)')[0]
+			p = pg.appendInt('Swindex', label='Index (0-based, 0 = first camera)')[0]
 			p.min, p.max = 0, 15
 			p.clampMin = p.clampMax = True
 			p.normMin, p.normMax = 0, 15
@@ -475,29 +481,29 @@ class _Builder:
 		M = self.M
 		pg = self.page('Impact')
 		if not self.exists('Impact'):
-			pg.appendPulse('Impact', label='Impact (押した瞬間に 1 回)')
+			pg.appendPulse('Impact', label='Impact (fires once per press)')
 			self.added.append('Impact')
 		if not self.exists('Impduration'):
-			self.addFloat(pg, 'Impduration', 'Duration (秒)', 1.0, lo=0.01, normMax=8.0)
+			self.addFloat(pg, 'Impduration', 'Duration (s)', 1.0, lo=0.01, normMax=8.0)
 			self.added.append('Impduration')
 		if not self.exists('Impattack'):
-			self.addFloat(pg, 'Impattack', 'Attack (引ききるまでの割合)', 0.25, lo=0.05, hi=0.95)
+			self.addFloat(pg, 'Impattack', 'Attack (fraction until peak)', 0.25, lo=0.05, hi=0.95)
 			self.added.append('Impattack')
-		for name, label, default in (('Impattackease', 'Attack Ease (引くときのイージング)', 'smooth'),
-									 ('Impreleaseease', 'Release Ease (戻るときのイージング)', 'expo_out'),
-									 ('Impspinease', 'Spin Ease (回転のイージング。Attack の間に回る)', 'smooth')):
+		for name, label, default in (('Impattackease', 'Attack Ease', 'smooth'),
+									 ('Impreleaseease', 'Release Ease', 'expo_out'),
+									 ('Impspinease', 'Spin Ease (spins during Attack)', 'smooth')):
 			if not self.exists(name):
 				self.addMenu(pg, name, label, M.EASE_NAMES, M.EASE_NAMES, default)
 				self.added.append(name)
 		if not self.exists('Impspin'):
-			self.addFloat(pg, 'Impspin', 'Spin (度。1 回ごとに足して残る)', 60.0, normMin=-180.0, normMax=180.0)
+			self.addFloat(pg, 'Impspin', 'Spin (deg, accumulates per impact)', 60.0, normMin=-180.0, normMax=180.0)
 			self.added.append('Impspin')
 		if not self.exists('Impspindir'):
 			self.addMenu(pg, 'Impspindir', 'Spin Dir', ['cw', 'ccw', 'alternate', 'random'],
 						 ['CW', 'CCW', 'Alternate', 'Random'], 'alternate')
 			self.added.append('Impspindir')
 		if not self.exists('Impzoom'):
-			self.addFloat(pg, 'Impzoom', 'Zoom (-1 で 0.5 倍に寄る、1 で 2 倍に引く。%s にかける)' % ('距離' if self.is3d else '幅'),
+			self.addFloat(pg, 'Impzoom', 'Zoom (-1 = 0.5x in, 1 = 2x out, scales %s)' % ('distance' if self.is3d else 'width'),
 						  0.5, lo=-1.0, hi=1.0, normMin=-1.0, normMax=1.0)
 			self.added.append('Impzoom')
 		if not self.exists('Impreset'):
@@ -510,17 +516,17 @@ class _Builder:
 			self.addMenu(pg, 'Impresetease', 'Reset Ease', M.EASE_NAMES, M.EASE_NAMES, 'smooth')
 			self.added.append('Impresetease')
 		if not self.exists('Impswitchpeak'):
-			self.addToggle(pg, 'Impswitchpeak', 'Switch Peak (いちばん引いた瞬間に Update。ブレンド 0)', False)
+			self.addToggle(pg, 'Impswitchpeak', 'Switch Peak (Update at peak, no blend)', False)
 			self.added.append('Impswitchpeak')
 
 	def buildRender(self):
 		pg = self.page('Render')
 		if not self.exists('Rendergeo'):
-			p = pg.appendStr('Rendergeo', label='Geometry (パス / パターン。空白区切り。空なら preview_geo_%s)' % self.dim)[0]
+			p = pg.appendStr('Rendergeo', label='Geometry (paths / patterns, space separated; empty = preview_geo_%s)' % self.dim)[0]
 			self.setDefault(p, '')
 			self.added.append('Rendergeo')
 		if self.is3d and not self.exists('Renderlights'):
-			p = pg.appendStr('Renderlights', label='Lights (パス / パターン。空白区切り)')[0]
+			p = pg.appendStr('Renderlights', label='Lights (paths / patterns, space separated)')[0]
 			self.setDefault(p, '')
 			self.added.append('Renderlights')
 		if not self.exists('Resolution1'):
@@ -543,7 +549,7 @@ class _Builder:
 			self.setDefault(p, 32)
 			self.added.append('Dofquality')
 		if not self.exists('Dofmaxradius'):
-			self.addFloat(pg, 'Dofmaxradius', 'DOF Max Radius (高さに対する割合)', 0.02, lo=0.0, normMax=0.1)
+			self.addFloat(pg, 'Dofmaxradius', 'DOF Max Radius (fraction of height)', 0.02, lo=0.0, normMax=0.1)
 			self.added.append('Dofmaxradius')
 
 	def buildControl(self):
@@ -559,7 +565,7 @@ class _Builder:
 		old = getattr(self.comp.par, 'Activecams', None)
 		if old is not None:
 			old.destroy()
-			self.log('廃止したパラメータ Activecams を消しました')
+			self.log('removed obsolete parameter Activecams')
 		# Active Group (表示専用): Switch ページの Swgroup のラベルを式で参照する
 		if not self.exists('Activegroup'):
 			self.setDefault(pg.appendStr('Activegroup', label='Active Group')[0], '')
@@ -572,13 +578,13 @@ class _Builder:
 		try:
 			p.readOnly = True
 		except Exception as e:
-			self.log('Activegroup を読み取り専用にできませんでした: %r' % e)
+			self.log('cannot make Activegroup read-only: %r' % e)
 		# Swap A / B: Active Group のカメラのメニュー (項目名 = ブロック番号。項目は拡張が書き換える)。以前の Int は作り直す
 		for name in ('Reordera', 'Reorderb'):
 			p = getattr(self.comp.par, name, None)
 			if p is not None and not p.isMenu:
 				p.destroy()
-				self.log('%s を Int からメニューに作り直しました' % name)
+				self.log('rebuilt %s from Int to Menu' % name)
 			if not self.exists(name):
 				self.addMenu(pg, name, name, [self.M.NONE], ['(none)'], self.M.NONE)
 				self.added.append(name)
@@ -630,7 +636,7 @@ class _Builder:
 			order = [g.name[len(seqName) + 1:] for g in self._blockGroups(seqName)]
 			want = [base for base, _, _ in layout]
 			if order and order != want:
-				self.log('!!! Sequence %s のブロックの並びが今の設計と違います (rebuild=True で作り直すと揃います。値は Export / Import JSON で引き継げます)' % seqName)
+				self.log('!!! Sequence %s block order differs from the current layout (run with rebuild=True; keep values via Export / Import JSON)' % seqName)
 		# Cam 以外のページ
 		for pageName, layout in PAGE_LAYOUT.items():
 			pg = self.pages.get(pageName)
@@ -655,7 +661,7 @@ class _Builder:
 				try:
 					pg.sort(*(names + rest))
 				except Exception as e:
-					self.log('ページ %s の並び替えをスキップ: %r' % (pageName, e))
+					self.log('skipped reordering page %s: %r' % (pageName, e))
 
 	def _blockGroups(self, seqName):
 		"""Sequence のブロック 0 のパラメータ組 (作った順)"""
@@ -676,7 +682,7 @@ class _Builder:
 			if order != cur:
 				self.comp.sortCustomPages(*order)
 		except Exception as e:
-			self.log('ページの並び替えをスキップ:', e)
+			self.log('skipped page reorder:', e)
 
 	def fixMotionMenus(self):
 		"""既存のカメラの Motion のメニューを今の一覧に合わせる (廃止したモーションは読み替える)"""
@@ -692,7 +698,7 @@ class _Builder:
 			new = M.PRESET_MOTION_ALIAS.get(old, old)
 			if new != old or old not in names:
 				p.val = new if new in names else names[0]
-				self.log('%s のモーション %s を %s に置き換えました' % (p.name, old, p.eval()))
+				self.log('%s: motion %s replaced with %s' % (p.name, old, p.eval()))
 
 	# --- オペレーター ---
 	def node(self, name, optype, x, y):
@@ -701,7 +707,7 @@ class _Builder:
 			o = self.comp.create(optype, name)
 			o.nodeX = x
 			o.nodeY = y
-			self.log('作りました:', o.path)
+			self.log('created:', o.path)
 		return o
 
 	def setParAny(self, o, names, val, label, expr=False):
@@ -718,9 +724,9 @@ class _Builder:
 					p.val = val
 				return True
 			except Exception as e:
-				self.log('%s の %s を設定できませんでした: %r' % (o.name, n, e))
+				self.log('cannot set %s.%s: %r' % (o.name, n, e))
 				return False
-		self.log('%s に %s のパラメータが見つかりません (候補: %s)。手で %s にしてください' % (o.name, label, ' / '.join(names), val))
+		self.log('%s has no %s parameter (candidates: %s). Set it to %s manually' % (o.name, label, ' / '.join(names), val))
 		return False
 
 	@staticmethod
@@ -734,7 +740,7 @@ class _Builder:
 				return
 			o.inputConnectors[index].connect(src)
 		except Exception as e:
-			self.log('%s の入力に %s をつなげませんでした (%r)。手でつないでください' % (o.name, src.name, e))
+			self.log('cannot connect %s input to %s (%r). Connect it manually' % (o.name, src.name, e))
 
 	def fill(self, text, **kw):
 		text = text.replace('@@EXT@@', self.ext).replace('@@T@@', self.dim).replace('@@TITLE@@', self.title)
@@ -755,7 +761,7 @@ class _Builder:
 		self.setText(cb, text)
 		p = getattr(s.par, 'callbacks', None)
 		if p is None:
-			self.log('%s に callbacks のパラメータが見つかりません。手で %s を指定してください' % (s.name, cb.name))
+			self.log('%s has no callbacks parameter. Set it to %s manually' % (s.name, cb.name))
 		elif p.eval() != cb:
 			p.val = cb.name
 		self.connectInput(s, src)
@@ -868,7 +874,7 @@ class _Builder:
 			if dof.seq.vec.numBlocks < 2:
 				dof.seq.vec.numBlocks = 2
 		except Exception as e:
-			self.log('dof_3d の Vectors のブロック数を設定できませんでした (%r)。手で 2 個にしてください' % e)
+			self.log('cannot set dof_3d Vectors block count (%r). Set it to 2 manually' % e)
 		vecs = (
 			('uFocus', ("parent().op('outs')['focus'][0]",
 						"parent().op('outs')['aperture'][0] * parent().op('outs')['dof'][0] * %g" % APERTURE_SCALE,
@@ -890,7 +896,7 @@ class _Builder:
 		self.setText(px, self.fill(PAREXEC_TEXT, PARS=pars))
 		p = getattr(px.par, 'op', None)
 		if p is None:
-			self.log("parexec に OP のパラメータが見つかりません。手で '..' にしてください")
+			self.log("parexec has no OP parameter. Set it to '..' manually")
 		elif p.mode != ParMode.CONSTANT or str(p.val) != '..':
 			p.mode = ParMode.CONSTANT
 			p.val = '..'
@@ -906,7 +912,7 @@ class _Builder:
 		pd = self.node(parName, parameterDAT, x, y)
 		p = getattr(pd.par, 'ops', None) or getattr(pd.par, 'op', None)   # Parameter DAT の OP の名前は ops
 		if p is None:
-			self.log("%s に OP のパラメータが見つかりません。手で '..' にしてください" % parName)
+			self.log("%s has no OP parameter. Set it to '..' manually" % parName)
 		elif p.mode != ParMode.CONSTANT or p.eval() is None or str(p.val) != '..':
 			p.mode = ParMode.CONSTANT
 			p.val = '..'
@@ -924,7 +930,7 @@ class _Builder:
 		self.setParAny(ex, ('active',), True, 'Active')
 
 	def run(self):
-		self.log('対象:', self.comp.path)
+		self.log('target:', self.comp.path)
 		if self.rebuild:
 			for name in self.pageNames + ('Cameras',):     # Cameras = 2026-12-13 の分割直後のページ名
 				if name in self.pages:
@@ -942,8 +948,8 @@ class _Builder:
 		self.buildNodes()
 		self.buildWatchers()
 		if self.added:
-			self.log('追加したパラメータ:', ', '.join(self.added))
-		self.log("完了。Extensions ページで Extension 1 Object = op('./%s').module.%s(me) を設定し、Re-Init Extensions を押してください"
+			self.log('added parameters:', ', '.join(self.added))
+		self.log("done. On the Extensions page set Extension 1 Object = op('./%s').module.%s(me) and press Re-Init Extensions"
 				 % (self.ext, self.ext))
 
 

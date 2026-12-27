@@ -206,7 +206,7 @@ def Tween(pars, values, time=0.3, ease='smooth', delay=0.0):
 	if single:
 		values = values * len(pars)
 	if len(values) != len(pars):
-		raise ValueError('[tdlerp] pars (%d) と values (%d) の個数が違います' % (len(pars), len(values)))
+		raise ValueError('[tdlerp] pars (%d) and values (%d) differ in count' % (len(pars), len(values)))
 	now = _now()
 	new = []
 	for p, v in zip(pars, values):      # 先に全部変換する (途中で失敗しても何も登録しない)
@@ -229,7 +229,7 @@ def Tween(pars, values, time=0.3, ease='smooth', delay=0.0):
 def TweenPar(o, name, values, time=0.3, ease='smooth', delay=0.0):
 	"""OP o のパラメータ name (または name + r/g/b/a など) を補間する"""
 	if o is None:
-		raise ValueError('[tdlerp] OP が見つかりません')
+		raise ValueError('[tdlerp] OP not found')
 	p = getattr(o.par, name, None)
 	if p is not None:
 		return Tween(p, values, time, ease, delay)
@@ -238,7 +238,7 @@ def TweenPar(o, name, values, time=0.3, ease='smooth', delay=0.0):
 		pars = [getattr(o.par, name + c, None) for c in suf[:n]]
 		if len(pars) == n and all(x is not None for x in pars):
 			return Tween(pars, values, time, ease, delay)
-	raise ValueError('[tdlerp] %s にパラメータ %r (%s) が見つかりません'
+	raise ValueError('[tdlerp] %s has no parameter %r (%s)'
 					 % (o.path, name, ' / '.join(name + s[:n] for s in SUFFIXES)))
 
 
