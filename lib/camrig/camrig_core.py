@@ -736,9 +736,9 @@ class CameraRigBase:
 		elif name == 'Checkrotation':
 			self.CheckRotation()
 		elif name == 'Jsonexport':
-			self._presetCall(self.ExportJson)
+			self._presetCall(lambda: self.ExportJson(confirm=True))
 		elif name == 'Jsonimport':
-			self._presetCall(self.ImportJson)
+			self._presetCall(lambda: self.ImportJson(confirm=True))
 		elif name == 'Jsonmerge':
 			self._presetCall(self.MergeJson)
 
@@ -820,6 +820,33 @@ class CameraRigBase:
 			return
 		if msg:
 			self._popup(msg)
+
+	def _confirm(self, msg, okLabel):
+		"""ダイアログで確かめる (ボタン Cancel / okLabel。okLabel なら True。出せなければ False)"""
+		try:
+			k = ui.messageBox(self.TITLE, msg, buttons=['Cancel', okLabel])
+		except Exception as e:
+			self._log('cannot show confirm dialog (cancelled):', repr(e))
+			return False
+		return k == 1
+
+	def _confirmOverwrite(self, path):
+		"""既にあるファイルに書き出してよいか確かめる (Overwrite なら True)"""
+		return self._confirm('The file already exists. Overwrite it?\n\n%s' % path, 'Overwrite')
+
+	def _confirmImport(self, path, data):
+		"""今のパラメータをファイルの内容で置き換えてよいか確かめる (Import なら True)"""
+		parts = []
+		if data.get('cameras') is not None:
+			parts.append('cameras (%d now -> %d in file)' % (self._camCount(), len(data['cameras'])))
+		if data.get('groups') is not None:
+			parts.append('groups (%d now -> %d in file)' % (len(self.groupNames), len(data['groups'])))
+		pages = [k.capitalize() for k in ('switch', 'impact', 'effects') if data.get(k)]
+		if pages:
+			parts.append(' / '.join(pages) + ' settings')
+		msg = ('Import replaces the current parameters with the file:\n  %s\n\n'
+			   'Unsaved changes will be lost. Continue?\n\n%s') % ('\n  '.join(parts) or '(nothing)', path)
+		return self._confirm(msg, 'Import')
 
 	def _popup(self, msg):
 		try:
@@ -1846,8 +1873,13 @@ class CameraRigBase:
 				out[p.name] = self._dumpPar(p)
 		return out
 
-	def ExportJson(self, path=None):
+	def ExportJson(self, path=None, confirm=False):
+		"""プリセットを JSON に書き出す。confirm = True (Export JSON のボタン) なら、既にあるファイルは
+		   上書きしてよいかダイアログで確かめる (Cancel なら書かずに None を返す)"""
 		path = self._jsonPath(path)
+		if confirm and os.path.exists(path) and not self._confirmOverwrite(path):
+			self._log('export cancelled (file exists):', path)
+			return None
 		cams = self._dumpBlocks(CAM_SEQ, self._camCount())
 		groups = [str(p.eval()) if p is not None else '' for p in
 				  (self._groupLabelPar(i) for i in range(self._seqCount(GRP_SEQ)))]
@@ -1955,9 +1987,14 @@ class CameraRigBase:
 				raise ValueError('"%s" must be an object: %s' % (key, path))
 		return data, old
 
-	def ImportJson(self, path=None):
+	def ImportJson(self, path=None, confirm=False):
+		"""プリセットで今のパラメータを置き換える。confirm = True (Import JSON のボタン) なら、検証のあとに
+		   置き換えてよいかダイアログで確かめる (Cancel なら何も変えずに None を返す)"""
 		path = self._jsonPath(path)
 		data, old = self.ReadPreset(path)     # 検証 (全部通ってから書き換える)
+		if confirm and not self._confirmImport(path, data):
+			self._log('import cancelled:', path)
+			return None
 		cams = data.get('cameras')
 		groups = data.get('groups')
 		# 1) ブロック数

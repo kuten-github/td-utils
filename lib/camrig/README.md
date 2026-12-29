@@ -86,6 +86,9 @@ version 5 / 6 のファイルも読めます（カメラのブロックを今の
 
 3D / 2D が 1 つだった旧 camera_rig のファイル（version 4 以前）も読めます。そのモジュールの次元の部分だけを読みます（S3d* / S2d* → Sw*、I3d* / I2d* → Imp*）。
 
+Export JSON: JSON File が既にあるときは、上書きしてよいかダイアログで確かめます（Cancel なら書き出しません）。
+Import JSON: ファイルを検証したあと、今のパラメータ（カメラ・グループ・Switch / Impact / Effects）を置き換えてよいかダイアログで確かめます（Cancel なら何も変えません）。Merge JSON は今のカメラを書き換えないので確かめません。
+
 Merge JSON（`Jsonmerge`）: ファイルのカメラを今のカメラの後ろに足します（Import JSON は置き換え）。
 
 - 今のカメラ・Switch / Impact / Effects の設定は変えません
