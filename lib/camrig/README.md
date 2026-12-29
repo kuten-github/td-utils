@@ -30,8 +30,8 @@
 | Impact | Impact（Pulse）/ Impduration / Impattack / Impattackease / Impreleaseease / Impspinease / Impspin / Impspindir / Impzoom / Impswitchpeak / Impreset（Pulse。インパクトで足した回転を基準の角度へ戻す）/ Impresettime / Impresetease |
 | Effects（3D） | 全カメラ共通の Shake / DOF: Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius（Shake / DOF を切ると下のパラメータは無効） |
 | Render | Rendergeo / Renderlights（3D）/ Resolution / Bgcolor |
-| Control | Rebuildcams / Checkrotation（3D）/ Activegroup（読み取り専用。Swgroup の名前を式で表示）/ Reordera・Reorderb（Swap A / B。全カメラのメニュー「番号: カメラ名」。グループでは絞らない（グループを変えるたびに項目が変わらないように）。項目は Table DAT `swap_menu` から `menuSource` で読み、拡張は表だけを書き換える（メニューの定義を書き換えるとパラメータのダイアログのスクロールが先頭に戻るため）。項目名 = ブロック番号）・Reorderswap（A と B を入れ替える。今のカメラは入れ替え後の番号に付いていく） |
-| Preset | Jsonfile / Jsonexport / Jsonimport |
+| Control | Rebuildcams / Checkrotation（3D）/ Activegroup（読み取り専用。Swgroup の名前を式で表示）/ Reordera・Reorderb（Swap A / B。全カメラのメニュー「番号: カメラ名」。グループでは絞らない（グループを変えるたびに項目が変わらないように）。項目は Table DAT `swap_menu` から `menuSource` で読み、拡張は表だけを書き換える（メニューの定義を書き換えるとパラメータのダイアログのスクロールが先頭に戻るため）。項目名 = ブロック番号）・Reorderswap（A と B を入れ替える。今のカメラは入れ替え後の番号に付いていく）/ Reordersort（Sort Cameras by Group: カメラのブロックを Groups ページのグループの順にまとめる。グループ内は今の順、(none) は最後）/ Reordergroupa・Reordergroupb・Reordergroupswap（Swap Group A / B / Swap Groups: グループ A と B の並びを入れ替え、カメラもグループのまとまりごと入れ替える。グループが 2 つ未満のときは無効） |
+| Preset | Jsonfile / Jsonexport / Jsonimport / Jsonmerge（Merge JSON: ファイルのカメラを今のカメラの後ろに足す） |
 
 カメラのブロックの補足:
 
@@ -84,3 +84,9 @@ TD は Sequence のブロック番号ごとに定義（ラベル・メニュー�
 version 5 のファイルも読めます（カメラのブロックを今の形に読み替え、effects はカメラごとの Shake / DOF から作ります）。
 
 3D / 2D が 1 つだった旧 camera_rig のファイル（version 4 以前）も読めます。そのモジュールの次元の部分だけを読みます（S3d* / S2d* → Sw*、I3d* / I2d* → Imp*）。
+
+Merge JSON（`Jsonmerge`）: ファイルのカメラを今のカメラの後ろに足します（Import JSON は置き換え）。
+
+- 今のカメラ・Switch / Impact / Effects の設定は変えません
+- グループは名前でまとめます。ファイルのグループのうち、今のグループに無い名前だけを後ろに足します（同じ名前のグループは 1 つ）。カメラの Group がどちらにも無い名前なら (none)
+- 同じ名前のカメラがあってもそのまま足します（カメラ COMP・切り替え・Swap はブロックの番号で動くので、名前の重複は表示だけの問題です）

@@ -28,7 +28,7 @@ CookCams / CookOuts / CookState を呼んで行う。
   Impact: Impact (Pulse) / Impduration / Impattack / Impattackease / Impreleaseease / Impspinease / Impspin / Impspindir / Impzoom / Impswitchpeak
   Effects (3D): Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius (全カメラ共通)
   Render: Rendergeo / Renderlights (3D) / Resolution / Bgcolor
-  Control: Rebuildcams / Checkrotation (3D)   Preset: Jsonfile / Jsonexport / Jsonimport
+  Control: Rebuildcams / Checkrotation (3D)   Preset: Jsonfile / Jsonexport / Jsonimport / Jsonmerge
 
 回転の規約 (ROT_ORDER)
   カメラは -Z 方向を向く。向き (カメラ位置 -> 注視点) と roll から
@@ -721,6 +721,10 @@ class CameraRigBase:
 			self.ResetSpin()
 		elif name == 'Reorderswap':
 			self.SwapCams()
+		elif name == 'Reordersort':
+			self.SortCamsByGroup()
+		elif name == 'Reordergroupswap':
+			self.SwapGroups()
 		elif name == 'Rebuildcams':
 			self.SyncAll()
 		elif name == 'Checkrotation':
@@ -729,6 +733,8 @@ class CameraRigBase:
 			self._presetCall(self.ExportJson)
 		elif name == 'Jsonimport':
 			self._presetCall(self.ImportJson)
+		elif name == 'Jsonmerge':
+			self._presetCall(self.MergeJson)
 
 	def OnCamTable(self):
 		"""Parameter DAT cam_pars の DAT Execute (onTableChange) から呼ばれる (Cam のブロックの増減)"""
@@ -897,26 +903,44 @@ class CameraRigBase:
 			items.append((p, remap(str(p.eval()))))
 		for p, v in items:
 			self._setMenu(p, names, labels, v)
+		self._refreshGroupSwapMenus()
 		if renames:
 			self._log('group renamed: %s' % ', '.join('%s -> %s' % kv for kv in renames.items()))
 		self._writeState()
 
-	def _applyCamGroupMenus(self):
-		"""カメラのブロックの Group メニューを今のグループ名の一覧に合わせる (増えたブロックの修復)"""
+	def _applyCamGroupMenus(self, values=None):
+		"""カメラのブロックの Group メニューを今のグループ名の一覧に合わせる (増えたブロックの修復)。
+		   メニューの値は項目の番号で持たれ、メニューの定義は全ブロックで共有なので、項目を書き換える前に
+		   全ブロックの値 (名前) を読んでおき、書き換えたあとに戻す (values = 先に読んだ値)"""
 		names, labels = self._groupMenu()
-		for i in range(self._camCount()):
-			p = self._camPar(i, 'group')
-			if p is not None:
-				v = str(p.eval())
-				self._setMenu(p, names, labels, v if v in names else NONE)
+		ps = [p for p in (self._camPar(i, 'group') for i in range(self._camCount())) if p is not None]
+		vals = values if values is not None else [str(p.eval()) for p in ps]
+		for p, v in zip(ps, vals):
+			self._setMenu(p, names, labels, v if v in names else NONE)
 
 	def _applyAllGroupMenus(self):
-		self._applyCamGroupMenus()
+		"""Group / Swgroup / Swap Group A・B のメニューを今のグループ名に合わせる (値は名前で保つ)"""
+		cams = [str(p.eval()) for p in (self._camPar(i, 'group') for i in range(self._camCount())) if p is not None]
+		sw = self._par('Swgroup')
+		swv = str(sw.eval()) if sw is not None else None
+		self._applyCamGroupMenus(cams)
 		names, labels = self._groupMenu()
-		p = self._par('Swgroup')
-		if p is not None:
+		if sw is not None:
+			self._setMenu(sw, names, labels, swv if swv in names else NONE)
+		self._refreshGroupSwapMenus()
+
+	def _refreshGroupSwapMenus(self):
+		"""Swap Group A / B (Reordergroupa / Reordergroupb) のメニュー = グループ名 (Groups ページの順)。
+		   グループが変わったときだけ呼ぶ (メニューの項目を書き換えるとダイアログのスクロールが先頭に戻るため)"""
+		g = self._unique(self.groupNames)
+		names = g if g else [NONE]
+		labels = g if g else ['(none)']
+		for pname, k in (('Reordergroupa', 0), ('Reordergroupb', 1)):
+			p = self._par(pname)
+			if p is None or not p.isMenu:
+				continue
 			v = str(p.eval())
-			self._setMenu(p, names, labels, v if v in names else NONE)
+			self._setMenu(p, names, labels, v if v in names else names[min(k, len(names) - 1)])
 
 	def _activeGroup(self):
 		g = str(self._val('Swgroup', NONE))
@@ -1567,6 +1591,36 @@ class CameraRigBase:
 	# ------------------------------------------------------------------
 	# カメラの入れ替え (Sequence Cam のブロック 2 つを入れ替える)
 	# ------------------------------------------------------------------
+	def _swapBlocks(self, seqName, a, b):
+		"""Sequence seqName のブロック a と b (0 始まり) を入れ替える (値・式・バインドごと)"""
+		lo, hi = sorted((a, b))
+		getattr(self.ownerComp.seq, seqName).reorderBlocks(hi, lo)
+
+	def _applyCamOrder(self, order):
+		"""Cam のブロックを order (新しい位置 k に元のブロック order[k]) の並びにする。
+		   今のカメラ / 直前のカメラ / ショット時間 / Rotation Strength の角度は新しい番号に付け替える (出力は飛ばない)"""
+		n = len(order)
+		cur = list(range(n))
+		for k in range(n):
+			if cur[k] != order[k]:
+				j = cur.index(order[k])
+				self._swapBlocks(CAM_SEQ, k, j)
+				cur[k], cur[j] = cur[j], cur[k]
+		newPos = {old + 1: k + 1 for k, old in enumerate(order)}
+		st = self.state
+		st['cur'] = newPos.get(st['cur'], st['cur'])
+		st['prev'] = newPos.get(st['prev'], st['prev'])
+		self._fitActs(n, absTime.seconds)
+		rot = self._rotAcc[:n] + [0.0] * max(0, n - len(self._rotAcc))
+		self.acts = [self.acts[o] for o in order]
+		self.dirs = [self.dirs[o] for o in order]
+		self._rotAcc = [rot[o] for o in order]
+		self._camSig = None                    # カメラ COMP のコメント (名前) を次の同期で付け直す
+		self._requestSync('cams')
+		self._applyEnable()
+		self._mirrorIndex()
+		self._writeState()
+
 	def SwapCams(self, a=None, b=None):
 		"""Sequence Cam のブロック a と b (0 始まり) を入れ替える (省略時は Reordera / Reorderb)。
 		   ブロックの値は TD の reorderBlocks でまるごと入れ替わる。今のカメラ / 直前のカメラ / ショット時間は
@@ -1576,30 +1630,67 @@ class CameraRigBase:
 			a = int(self._val('Reordera', 0) if a is None else a)
 			b = int(self._val('Reorderb', 1) if b is None else b)
 		except Exception:
-			self._log('Swap: Active Group has no cameras')
+			self._log('Swap: no cameras')
 			return
 		if a == b or not (0 <= a < n and 0 <= b < n):
 			self._log('Swap: cannot swap blocks %d and %d (cameras are 0-%d)' % (a, b, n - 1))
 			return
-		lo, hi = sorted((a, b))
+		order = list(range(n))
+		order[a], order[b] = order[b], order[a]
 		try:
-			getattr(self.ownerComp.seq, CAM_SEQ).reorderBlocks(hi, lo)
+			self._applyCamOrder(order)
 		except Exception as e:
 			self._log('Swap failed:', repr(e))
 			return
-		m = {lo + 1: hi + 1, hi + 1: lo + 1}
-		st = self.state
-		st['cur'] = m.get(st['cur'], st['cur'])
-		st['prev'] = m.get(st['prev'], st['prev'])
-		self._fitActs(n, absTime.seconds)
-		for lst in (self.acts, self.dirs):
-			lst[lo], lst[hi] = lst[hi], lst[lo]
-		self._camSig = None                    # カメラ COMP のコメント (名前) を次の同期で付け直す
-		self._requestSync('cams')
-		self._applyEnable()
-		self._mirrorIndex()
+		self._log('swapped camera blocks %d and %d' % tuple(sorted((a, b))))
+
+	def _groupOrder(self):
+		"""カメラのブロックをグループの並び (Groups ページのブロック順) にまとめた並び。同じグループの中は今の順、
+		   どのグループにも入っていないカメラ ((none) / 無い名前) は最後"""
+		groups = self._unique(self.groupNames)
+		rank = {g: k for k, g in enumerate(groups)}
+		n = self._camCount()
+		return sorted(range(n), key=lambda i: (rank.get(self._camGroup(i), len(groups)), i))
+
+	def SortCamsByGroup(self):
+		"""カメラのブロックをグループの並びにまとめる (Reordersort)"""
+		order = self._groupOrder()
+		if order == list(range(len(order))):
+			self._log('Sort: cameras are already sorted by group')
+			return False
+		try:
+			self._applyCamOrder(order)
+		except Exception as e:
+			self._log('Sort failed:', repr(e))
+			return False
+		self._log('sorted cameras by group')
+		return True
+
+	def SwapGroups(self, a=None, b=None):
+		"""グループ a と b (名前。省略時は Reordergroupa / Reordergroupb) を入れ替える。
+		   Groups ページのブロックの並びを入れ替え、カメラのブロックもグループの並びにまとめ直す
+		   (グループ a のカメラのまとまりと b のまとまりが入れ替わる)。カメラの Group / Active Group は名前なので変わらない"""
+		names = self._unique(self.groupNames)
+		if len(names) < 2:
+			self._log('Swap Groups: needs 2 or more groups')
+			return
+		a = str(self._val('Reordergroupa', '') if a is None else a)
+		b = str(self._val('Reordergroupb', '') if b is None else b)
+		if a == b or a not in self.groupNames or b not in self.groupNames:
+			self._log('Swap Groups: cannot swap groups %r and %r' % (a, b))
+			return
+		ia, ib = self.groupNames.index(a), self.groupNames.index(b)
+		try:
+			self._swapBlocks(GRP_SEQ, ia, ib)
+		except Exception as e:
+			self._log('Swap Groups failed:', repr(e))
+			return
+		self.groupNames = self._readGroupNames()      # 名前は同じで並びだけ変わる (改名として扱わない)
+		self._applyAllGroupMenus()
+		self._requestSync('groups')
+		self.SortCamsByGroup()
 		self._writeState()
-		self._log('swapped camera blocks %d and %d' % (lo, hi))
+		self._log('swapped groups %s and %s' % (a, b))
 
 	def _tickEvents(self, now):
 		"""_frameEvents を 1 フレームに 1 回だけ実行する (outs と state の両方から呼ぶ)"""
@@ -1865,6 +1956,74 @@ class CameraRigBase:
 			' (%d values could not be set)' % bad if bad else ''))
 		return 'JSON imported.\n\n%s%s%s' % (
 			path, note, '\n\nvalues not set: %d (see Textport)' % bad if bad else '')
+
+	def _resetCamBlock(self, i):
+		"""ブロック i のパラメータを既定値の定数にする (足したブロックに前の値が残らないように。Name / Group は除く)"""
+		rx = re.compile(r'^%s%d(?!\d)(.+)$' % (CAM_SEQ, i))
+		for p in self.ownerComp.customPars:
+			m = rx.match(p.name)
+			if not m or self._isPulse(p) or p.style == 'Header' or m.group(1) in ('name', 'group'):
+				continue
+			try:
+				if p.mode != ParMode.CONSTANT:
+					p.mode = ParMode.CONSTANT
+				if p.val != p.default:
+					p.val = p.default
+			except Exception:
+				pass
+
+	def MergeJson(self, path=None):
+		"""プリセットのカメラを今のカメラの後ろに足す (今のカメラ・Switch / Impact / Effects は変えない)。
+		   グループは名前でまとめる: ファイルのグループのうち、今のグループに無い名前だけを後ろに足す。
+		   カメラの Group がどちらのグループにも無い名前なら (none)。カメラ名の重複はそのまま (動作は番号で決まる)"""
+		path = self._jsonPath(path)
+		data, old = self.ReadPreset(path)     # 検証 (全部通ってから書き換える)
+		cams = data.get('cameras') or []
+		fileGroups = data.get('groups') or []
+		if not cams and not fileGroups:
+			raise ValueError('preset has no cameras or groups: %s' % path)
+		bad = 0
+		# 1) グループ (名前の和集合。今の並びのあとに、無い名前をファイルの順で足す)
+		cur = self._readGroupNames()
+		addGroups = [g for g in self._unique([str(x) for x in fileGroups]) if g.strip() and g not in cur]
+		if addGroups:
+			seq = getattr(self.ownerComp.seq, GRP_SEQ)
+			base = int(seq.numBlocks)
+			seq.numBlocks = base + len(addGroups)
+			for k, name in enumerate(addGroups):
+				p = self._groupLabelPar(base + k)
+				if p is not None:
+					bad += 0 if self._loadPar(p, name) else 1
+		self.groupNames = self._readGroupNames()
+		self._applyAllGroupMenus()
+		# 2) カメラ (後ろに足す)
+		n0 = self._camCount()
+		if cams:
+			getattr(self.ownerComp.seq, CAM_SEQ).numBlocks = n0 + len(cams)
+		valid = set(self.groupNames)
+		for k, b in enumerate(cams):
+			i = n0 + k
+			self._resetCamBlock(i)
+			b = fixCamBlock(self.T, b)
+			g = b.get('group', NONE)
+			if not isinstance(g, dict) and str(g) not in valid:
+				b['group'] = NONE
+			for key, v in b.items():
+				p = self._par('%s%d%s' % (CAM_SEQ, i, key))
+				if p is None:
+					continue                      # 知らない名前 (廃止したパラメータ / 別の次元) は無視する
+				bad += 0 if self._loadPar(p, v) else 1
+		# 3) 同期は次のフレーム
+		self._applyEnable()
+		self._requestSync('cams')
+		self._requestSync('groups')
+		note = '' if old is None else '\n\n(converted from a version %d file)' % old
+		gtxt = ', '.join(addGroups) if addGroups else 'none'
+		self._log('merged:', path, '(cameras +%d = %d / groups added: %s)%s' % (
+			len(cams), n0 + len(cams), gtxt, ' (%d values could not be set)' % bad if bad else ''))
+		return 'JSON merged.\n\n%s\n\ncameras added: %d (blocks %d-%d, total %d)\ngroups added: %s%s%s' % (
+			path, len(cams), n0, n0 + len(cams) - 1, n0 + len(cams), gtxt, note,
+			'\n\nvalues not set: %d (see Textport)' % bad if bad else '')
 
 	# ------------------------------------------------------------------
 	# レンダーの対象 (Render TOP の geometry / lights の式から呼ばれる)

@@ -18,7 +18,7 @@ camrig_setup - camera_rig_3d / camera_rig_2d のセットアップ (td-utils/lib
 			 Effects : Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius (3D。全カメラ共通)
 			 Render  : Rendergeo / Renderlights (3D) / Resolution / Bgcolor
 			 Control : Rebuildcams / Checkrotation (3D)
-			 Preset  : Jsonfile / Jsonexport / Jsonimport
+			 Preset  : Jsonfile / Jsonexport / Jsonimport / Jsonmerge
 	 Sequence の作り方は公式ドキュメントどおり (appendSequence -> ブロック内のパラメータを素の名前で追加 ->
 	 seq.blockSize -> seq.numBlocks)。ブロックのパラメータ名は Cam0name / Grp1label ... (添字のあとは小文字)
   2) 内部のオペレーター: clock / cams / outs / state (+ *_callbacks) / rig_state / プレビュー / レンダー / out1 (TOP) / out2 (CHOP)
@@ -92,8 +92,12 @@ PAGE_LAYOUT = {
 	'Control': (('Rebuildcams', 'Rebuild Cameras', False), ('Checkrotation', 'Check Rotation', False),
 				('Activegroup', 'Active Group', True),
 				('Reordera', 'Swap A', False), ('Reorderb', 'Swap B', False),
-				('Reorderswap', 'Swap Cameras', False)),
-	'Preset': (('Jsonfile', 'JSON File', False), ('Jsonexport', 'Export JSON', False), ('Jsonimport', 'Import JSON', False)),
+				('Reorderswap', 'Swap Cameras', False),
+				('Reordersort', 'Sort Cameras by Group', True),
+				('Reordergroupa', 'Swap Group A', False), ('Reordergroupb', 'Swap Group B', False),
+				('Reordergroupswap', 'Swap Groups', False)),
+	'Preset': (('Jsonfile', 'JSON File', False), ('Jsonexport', 'Export JSON', False), ('Jsonimport', 'Import JSON', False),
+			   ('Jsonmerge', 'Merge JSON (append cameras)', False)),
 }
 # Sequence (Cam* / Grp*) は parexec で見ない (ブロックを消したとき、消えたパラメータで onValueChange が呼ばれて TD が落ちる)
 PAREXEC_PARS = 'Sw* Imp* Json* Reorder* Rebuildcams Checkrotation'
@@ -665,6 +669,23 @@ class _Builder:
 		if not self.exists('Reorderswap'):
 			pg.appendPulse('Reorderswap', label='Swap Cameras')
 			self.added.append('Reorderswap')
+		# グループ単位: カメラをグループの並びにまとめる / グループ A と B を入れ替える (グループの並びとカメラのまとまり)
+		if not self.exists('Reordersort'):
+			pg.appendPulse('Reordersort', label='Sort Cameras by Group')
+			self.added.append('Reordersort')
+		gn, gl = list(INITIAL_GROUPS), list(INITIAL_GROUPS)
+		for name, k in (('Reordergroupa', 0), ('Reordergroupb', 1)):
+			if not self.exists(name):
+				self.addMenu(pg, name, name, gn, gl, gn[k])
+				self.added.append(name)
+		if not self.exists('Reordergroupswap'):
+			pg.appendPulse('Reordergroupswap', label='Swap Groups')
+			self.added.append('Reordergroupswap')
+		e = 'me.seq.%s.numBlocks >= 2' % self.M.GRP_SEQ      # グループが 2 つ以上のときだけ有効
+		for name in ('Reordergroupa', 'Reordergroupb', 'Reordergroupswap'):
+			p = getattr(self.comp.par, name)
+			if p.enableExpr != e:
+				p.enableExpr = e
 
 	def buildPreset(self):
 		pg = self.page('Preset')
@@ -672,7 +693,7 @@ class _Builder:
 			f = pg.appendFile('Jsonfile', label='JSON File')[0]
 			f.default = f.val = 'camera_rig_%s_preset.json' % self.dim
 			self.added.append('Jsonfile')
-		for name, label in (('Jsonexport', 'Export JSON'), ('Jsonimport', 'Import JSON')):
+		for name, label in (('Jsonexport', 'Export JSON'), ('Jsonimport', 'Import JSON'), ('Jsonmerge', 'Merge JSON (append cameras)')):
 			if not self.exists(name):
 				pg.appendPulse(name, label=label)
 				self.added.append(name)
