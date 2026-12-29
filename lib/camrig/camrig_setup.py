@@ -34,7 +34,7 @@ INITIAL_CAM = {
 	'3d': {'name': 'cam3d_1', 'group': 'Group1', 'motion': '3d_orbit', 'distance': 10.0},
 	'2d': {'name': 'cam2d_1', 'group': 'Group1', 'motion': '2d_float', 'distance': 2.0},
 }
-CAM_BLOCK_SIZE = {'3d': 22, '2d': 14}    # Cam の 1 ブロックのパラメータ組 (ParGroup) の数 (見出しも 1 組)
+CAM_BLOCK_SIZE = {'3d': 26, '2d': 18}    # Cam の 1 ブロックのパラメータ組 (ParGroup) の数 (見出しも 1 組)
 STATIC_POS = (0.0, 2.5, 10.0)             # Static の Position の初期値 (前の Static の基準の位置に近い)
 SWAP_MENU_SOURCE = "tdu.TableMenu(me.op('swap_menu'), nameCol='name', labelCol='label')"   # Swap A / B の項目
 APERTURE_SCALE = 0.01                    # ぼけの強さ = Aperture x DOF x APERTURE_SCALE
@@ -57,17 +57,23 @@ CAM_LAYOUT = {
 		   ('target', 'Target', False), ('lookat', 'Look At', False),
 		   ('focusop', 'Focus OP (SOP / POP / Geometry COMP)', False),
 		   ('distance', 'Distance', False), ('rotstrength', 'Rotation Strength', False),
+		   ('rotoffset', 'Rotation Offset (deg)', False),
 		   ('hdrstatic', 'Static', True), ('position', 'Position', False),
-		   ('hdrorbit', 'Orbit', True), ('orbitrate', 'Speed (rev/s)', False),
+		   ('hdrorbit', 'Orbit', True), ('orbitrate', 'Speed (rev/s)', False), ('orbitphase', 'Phase (deg)', False),
 		   ('orbitaxis', 'Axis', False), ('axisoffset', 'Axis Offset', False),
-		   ('hdrfly', 'Fly-through', True), ('flyrate', 'Speed (cycle/s)', False), ('flysway', 'Sway', False),
-		   ('theta', 'Theta', False), ('phi', 'Phi', False),
-		   ('hdrdolly', 'Dolly Zoom', True), ('dollyrate', 'Speed (cycle/s)', False), ('dollydepth', 'Depth', False)),
+		   ('hdrfly', 'Fly-through', True), ('flyrate', 'Speed (cycle/s)', False), ('flyphase', 'Phase (deg)', False),
+		   ('flysway', 'Sway', False), ('theta', 'Theta', False), ('phi', 'Phi', False),
+		   ('hdrdolly', 'Dolly Zoom', True), ('dollyrate', 'Speed (cycle/s)', False), ('dollyphase', 'Phase (deg)', False),
+		   ('dollydepth', 'Depth', False)),
 	'2d': (('name', 'Name', False), ('group', 'Group', False), ('motion', 'Motion', False),
 		   ('distance', 'Distance', False), ('rotstrength', 'Rotation Strength', False),
-		   ('hdrpan', 'Pan', True), ('panrate', 'Speed (cycle/s)', False), ('panamount', 'Amount', False),
-		   ('hdrzoom', 'Zoom', True), ('zoomrate', 'Speed (cycle/s)', False), ('zoomamount', 'Amount', False),
-		   ('hdrfloat', 'Float', True), ('floatrate', 'Speed (cycle/s)', False), ('floatamount', 'Amount', False)),
+		   ('rotoffset', 'Rotation Offset (deg)', False),
+		   ('hdrpan', 'Pan', True), ('panrate', 'Speed (cycle/s)', False), ('panphase', 'Phase (deg)', False),
+		   ('panamount', 'Amount', False),
+		   ('hdrzoom', 'Zoom', True), ('zoomrate', 'Speed (cycle/s)', False), ('zoomphase', 'Phase (deg)', False),
+		   ('zoomamount', 'Amount', False),
+		   ('hdrfloat', 'Float', True), ('floatrate', 'Speed (cycle/s)', False), ('floatphase', 'Phase (deg)', False),
+		   ('floatamount', 'Amount', False)),
 }
 GRP_LAYOUT = (('label', 'Name', False),)
 # Cam 以外のページ: (パラメータ組の名前, ラベル, セクション)。'Header*' は見出し (無ければ作る)。3D / 2D に無いものは飛ばす
@@ -288,7 +294,7 @@ class _Builder:
 		if core is None:
 			raise ValueError('[camrig_setup] Text DAT "camrig_core" not found in %s (File = camrig_core.py)' % comp.path)
 		self.M = core.module
-		if getattr(self.M, 'CORE_VERSION', 0) < 9:
+		if getattr(self.M, 'CORE_VERSION', 0) < 10:
 			raise ValueError('[camrig_setup] camrig_core is out of date. Press Reload File on its File page, then run again')
 		if comp.op(extName) is None:
 			raise ValueError('[camrig_setup] extension Text DAT "%s" not found in %s' % (extName, comp.path))
@@ -395,11 +401,17 @@ class _Builder:
 		def amount(base, default=1.0):
 			return lambda: self.addFloat(pg, base.capitalize(), base, default, lo=0.0, normMax=3.0)
 
+		def phase(base):
+			return lambda: self.addFloat(pg, base.capitalize(), base, 0.0, normMin=0.0, normMax=360.0)
+
 		make = {
 			'name': name,
 			'group': lambda: self.addMenu(pg, 'Group', 'Group', gn, gl, M.NONE),
 			'motion': motion,
 			'rotstrength': lambda: self.addFloat(pg, 'Rotstrength', 'Rotation Strength', 0.0, lo=0.0, normMax=2.0),
+			'rotoffset': lambda: self.addFloat(pg, 'Rotoffset', 'Rotation Offset (deg)', 0.0, normMin=-180.0, normMax=180.0),
+			'orbitphase': phase('orbitphase'), 'flyphase': phase('flyphase'), 'dollyphase': phase('dollyphase'),
+			'panphase': phase('panphase'), 'zoomphase': phase('zoomphase'), 'floatphase': phase('floatphase'),
 			'target': lambda: self.addMenu(pg, 'Target', 'Target', ['lookat', 'focusop'], ['Look At', 'Focus OP'], 'lookat'),
 			'lookat': lambda: pg.appendXYZ('Lookat', label='Look At'),
 			'position': position,

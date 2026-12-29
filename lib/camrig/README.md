@@ -35,20 +35,23 @@
 
 カメラのブロックの補足:
 
-Cam のブロック（CORE_VERSION 7）:
+Cam のブロック（CORE_VERSION 10）:
 
 | | 3D | 2D |
 |---|---|---|
-| 共通 | Name / Group / Motion / Target / Lookat / Focusop / Distance / Rotstrength | Name / Group / Motion / Distance / Rotstrength |
-| 見出しとその下 | **Static**: Position（XYZ）<br>**Orbit**: Orbitrate（周/秒）/ Orbitaxis / Axisoffset<br>**Fly-through**: Flyrate（往復/秒）/ Flysway / Theta / Phi<br>**Dolly Zoom**: Dollyrate（往復/秒）/ Dollydepth | **Pan**: Panrate / Panamount<br>**Zoom**: Zoomrate / Zoomamount<br>**Float**: Floatrate / Floatamount |
-| ブロックの組の数 | 22 | 14 |
+| 共通 | Name / Group / Motion / Target / Lookat / Focusop / Distance / Rotstrength / Rotoffset | Name / Group / Motion / Distance / Rotstrength / Rotoffset |
+| 見出しとその下 | **Static**: Position（XYZ）<br>**Orbit**: Orbitrate（周/秒）/ Orbitphase / Orbitaxis / Axisoffset<br>**Fly-through**: Flyrate（往復/秒）/ Flyphase / Flysway / Theta / Phi<br>**Dolly Zoom**: Dollyrate（往復/秒）/ Dollyphase / Dollydepth | **Pan**: Panrate / Panphase / Panamount<br>**Zoom**: Zoomrate / Zoomphase / Zoomamount<br>**Float**: Floatrate / Floatphase / Floatamount |
+| ブロックの組の数 | 26 | 18 |
 
 - 見出し（`Hdrstatic` / `Hdrorbit` …）は Header です。見出しとその下のパラメータは、そのモーションのときだけ有効になります
 - 3D: Static では Distance が無効（Position に置く）。Fly-through は常に Look At を見るので Target / Focus OP が無効。それ以外は Target に合わせて Look At / Focus OP のどちらかが有効
 - 有効 / 無効は `enableExpr`（式）で決めます。`enableExpr` と `enable` は Sequence の全ブロックで共有されるので、式はブロックの番号を書かず `me.curPar.sequenceBlock.par.Motion` のように評価中のブロックを見ます。拡張はメニューを変えるたびにパラメータを書き換えません
 - **Static** は定点カメラです。3D は `Position`（XYZ。ワールド座標）に置かれ、注視点（Look At / Focus OP）を向きます。Rotation Strength と Effects の Shake は Static でも効きます
-- **Rotation Strength** はロール（2D は rz）を一方向に足し続けます。角速度 = Strength × 30 度/秒。値を変えても角度は跳ばず、そこから速さだけ変わります。Control ページの Reset Rotation で全カメラの角度を 0 度へ戻せます（Reset Rotation Time 秒かけて Ease で。0 ならすぐ。戻している間も Rotation Strength の回転は続きます）
+- **Rotation Strength** はロール（2D は rz）を一方向に足し続けます。角速度 = Strength × 30 度/秒。値を変えても角度は跳ばず、そこから速さだけ変わります。Control ページの Reset Rotation で、全カメラの積み上げた角度を 0 度へ戻せます（Reset Rotation Time 秒かけて Ease で。0 ならすぐ。戻している間も Rotation Strength の回転は続きます）
+- **Rotation Offset**（度）はロールに足す固定の角度です（積み上げた角度 + Offset）。Reset Rotation は積み上げた分だけを戻すので、戻った先は Offset の角度です（カメラごとの角度の差が保たれる）
+- **Phase**（度。360 = 1 周期）は周期のあるモーションの位相のオフセットです。同じ Speed のカメラどうしで、Orbit なら周回の位置、Fly-through / Dolly Zoom / Pan / Zoom なら往復のタイミングをずらせます（例: 2 台を 0 / 180 にすると Orbit で反対側を回る）。Float はノイズの時刻を Phase / 360 周期ぶんずらします
 - Shake の揺れの大きさはカメラから注視点までの距離に比例します
+- CORE_VERSION 10 で Rotation Offset と各モーションの Phase を足しました（Cam のブロックが 3D 22 → 26 組、2D 14 → 18 組）。前の版のモジュールは Export JSON → `rebuild=True` で setup → Import JSON で戻します（ファイルに無い Phase / Offset は 0 になります）。Import JSON はファイルに無いカメラの項目を既定値にします
 - CORE_VERSION 9 で Impact ページの Reset Spin（Impreset / Impresettime / Impresetease）を廃止し、Control ページの Reset Rotation に統合しました（Rotation Strength の角度とインパクトの回転を同じ Time / Ease で一緒に戻す）。setup（`rebuild=False` でよい）が古いパラメータを消します。古いプリセットの Impresettime / Impresetease は読み込みで無視します
 - CORE_VERSION 8 で FOV をカメラごとから Effects ページの共通の Fxfov へ移しました（3D の Cam のブロックが 23 → 22 組）。前の版のモジュールは Export JSON → `rebuild=True` で setup → Import JSON で戻します（Fxfov は 1 台目のカメラの FOV になります）
 - CORE_VERSION 7 で廃止: Motionspeed / Motionamount（モーションごとの Speed / Amount に分けた）、Orbitspeed / Rollspeed（Orbit の Speed と Rotation Strength と効果が重なるため）、カメラごとの Shake / DOF（Effects ページへ）。前の版で作ったモジュールは setup が警告を出すので、Export JSON → `rebuild=True` で setup → Import JSON で値を戻してください（読み込みで次のように読み替えます）

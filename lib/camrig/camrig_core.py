@@ -44,7 +44,7 @@ import os
 import random
 import re
 
-CORE_VERSION = 9                 # このファイルの版 (camrig_setup が古い DAT を検出する)
+CORE_VERSION = 10                 # このファイルの版 (camrig_setup が古い DAT を検出する)
 TAU = math.pi * 2.0
 DIMS = ('3d', '2d')
 CAM_SEQ = 'Cam'                  # カメラの Sequence 名
@@ -103,12 +103,12 @@ MOTION_SET_2D = frozenset(MOTION_NAMES_2D)
 #   そのモーションのときだけ有効になる。見出しの無いモーション (2D Static) は固有のパラメータが無い
 MOTION_SECTIONS = {
 	'3d': (('3d_static', 'hdrstatic', ('position',)),
-		   ('3d_orbit', 'hdrorbit', ('orbitrate', 'orbitaxis', 'axisoffset')),
-		   ('3d_flythrough', 'hdrfly', ('flyrate', 'flysway', 'theta', 'phi')),
-		   ('3d_dollyzoom', 'hdrdolly', ('dollyrate', 'dollydepth'))),
-	'2d': (('2d_pan', 'hdrpan', ('panrate', 'panamount')),
-		   ('2d_zoom', 'hdrzoom', ('zoomrate', 'zoomamount')),
-		   ('2d_float', 'hdrfloat', ('floatrate', 'floatamount'))),
+		   ('3d_orbit', 'hdrorbit', ('orbitrate', 'orbitphase', 'orbitaxis', 'axisoffset')),
+		   ('3d_flythrough', 'hdrfly', ('flyrate', 'flyphase', 'flysway', 'theta', 'phi')),
+		   ('3d_dollyzoom', 'hdrdolly', ('dollyrate', 'dollyphase', 'dollydepth'))),
+	'2d': (('2d_pan', 'hdrpan', ('panrate', 'panphase', 'panamount')),
+		   ('2d_zoom', 'hdrzoom', ('zoomrate', 'zoomphase', 'zoomamount')),
+		   ('2d_float', 'hdrfloat', ('floatrate', 'floatphase', 'floatamount'))),
 }
 # solve3d / solve2d の rate / amt に渡すパラメータ (基本名, 既定値)。None = 使わない
 MOTION_RATE = {'3d_orbit': (('orbitrate', 0.1), None),
@@ -117,6 +117,9 @@ MOTION_RATE = {'3d_orbit': (('orbitrate', 0.1), None),
 			   '2d_pan': (('panrate', 0.1), ('panamount', 1.0)),
 			   '2d_zoom': (('zoomrate', 0.1), ('zoomamount', 1.0)),
 			   '2d_float': (('floatrate', 0.1), ('floatamount', 1.0))}
+# solve3d / solve2d の phase に渡すパラメータ (基本名)。周期の位相のオフセット (度。360 = 1 周期)
+MOTION_PHASE = {'3d_orbit': 'orbitphase', '3d_flythrough': 'flyphase', '3d_dollyzoom': 'dollyphase',
+				'2d_pan': 'panphase', '2d_zoom': 'zoomphase', '2d_float': 'floatphase'}
 
 
 def enableRules(dim):
@@ -299,19 +302,20 @@ def impactSpinProgress(x, a, spinEase='smooth'):
 
 
 def solve3d(motion, t, dist, fov, rot, tgt, rate=0.1, amt=1.0, axis=(0.0, 1.0, 0.0), axisOffset=2.5,
-			theta=0.0, phi=15.0, staticPos=None, shake=False, shakeAmt=0.0, shakeSpeed=1.0):
+			theta=0.0, phi=15.0, staticPos=None, shake=False, shakeAmt=0.0, shakeSpeed=1.0, phase=0.0):
 	"""3D カメラ。戻り値: (位置 [x, y, z], 注視点 [x, y, z], fov (度), roll (度))
 	   t = 絶対時間 (秒)、rate / amt = 今のモーションの Speed (サイクル/秒) / 大きさ (拡張がモーションの見出しの下から選ぶ)、
 	   Orbit: rate = 1 秒の周回数 (amt は使わない)、axis = 軸、axisOffset = 軸方向のずらし
 	   Fly-through: rate = 往復 / 秒、amt = Sway (横揺れ)、theta / phi = 端の向き (度)
 	   Dolly Zoom: rate = 往復 / 秒、amt = Depth (寄り引きの深さ)
-	   rot = Rotation Strength で足してきたロールの角度 (度。拡張が毎フレーム積み上げる)、
+	   phase = 周期の位相のオフセット (度。360 = 1 周期。Orbit なら周回の開始位置、往復なら往復のタイミングがずれる)、
+	   rot = ロールの角度 (度。Rotation Strength で積み上げた角度 + Rotation Offset。拡張が毎フレーム計算する)、
 	   staticPos = Static の固定位置 (ワールド座標。None なら注視点から Distance 離れた基準の位置)、
 	   shake = 共通の手ぶれ (Effects ページ。大きさは注視点までの距離に比例)"""
 	if motion not in MOTION_SET_3D:
 		motion = '3d_static'
 	dist = max(dist, 1e-3)
-	u = TAU * rate * t
+	u = TAU * rate * t + math.radians(phase)
 	el = DEF_EL
 	along = dist
 	fv = fov
@@ -350,15 +354,16 @@ def solve3d(motion, t, dist, fov, rot, tgt, rate=0.1, amt=1.0, axis=(0.0, 1.0, 0
 	return pos, tg, fv, roll
 
 
-def solve2d(motion, t, width, rot, rate=0.1, amt=1.0):
+def solve2d(motion, t, width, rot, rate=0.1, amt=1.0, phase=0.0):
 	"""2D カメラ。戻り値: (x, y, 見える範囲の幅 (Ortho Width), rz (度))
 	   rate / amt = 今のモーションの Speed (サイクル/秒) / Amount、
-	   rot = Rotation Strength で足してきた回転の角度 (度。拡張が毎フレーム積み上げる)"""
+	   phase = 周期の位相のオフセット (度。360 = 1 周期。Float はノイズの時刻を phase / 360 周期ぶんずらす)、
+	   rot = 回転の角度 (度。Rotation Strength で積み上げた角度 + Rotation Offset。拡張が毎フレーム計算する)"""
 	if motion not in MOTION_SET_2D:
 		motion = '2d_static'
 	width = max(width, 1e-6)
-	u = TAU * rate * t
-	xn = rate * t * 4.0
+	u = TAU * rate * t + math.radians(phase)
+	xn = (rate * t + phase / 360.0) * 4.0
 	x = y = 0.0
 	w = width
 	rz = 0.0
@@ -1358,6 +1363,16 @@ class CameraRigBase:
 		amt = float(self._cp(i, am[0], am[1])) if am else 1.0
 		return rate, amt
 
+	def _phase(self, i, motion):
+		"""今のモーションの Phase (度。MOTION_PHASE)。無いモーションは 0"""
+		base = MOTION_PHASE.get(motion)
+		return float(self._cp(i, base, 0.0)) if base else 0.0
+
+	def _rollAngle(self, i):
+		"""カメラ i に掛けるロールの角度 = Rotation Strength で積み上げた角度 + Rotation Offset (度)。
+		   Reset Rotation は積み上げた分だけを 0 に戻す (Offset の角度は残る)"""
+		return wrap180(self._rotAngle(i) + float(self._cp(i, 'rotoffset', 0.0)))
+
 	def _effects(self):
 		"""共通の FOV / Shake / DOF (Effects ページ)"""
 		return dict(fov=float(self._val('Fxfov', 45.0)),
@@ -1372,10 +1387,10 @@ class CameraRigBase:
 		motion = str(self._cp(i, 'motion', ''))
 		rate, amt = self._rateAmt(i, motion)
 		fx = fx or self._effects()
-		return dict(motion=motion, rate=rate, amt=amt,
+		return dict(motion=motion, rate=rate, amt=amt, phase=self._phase(i, motion),
 					dist=float(self._cp(i, 'distance', 10.0)),
 					fov=fx['fov'],
-					rot=self._rotAngle(i),
+					rot=self._rollAngle(i),
 					tgt=self._target(i, motion),
 					staticPos=self._staticPos(i),
 					shake=fx['shake'], shakeAmt=fx['shakeAmt'], shakeSpeed=fx['shakeSpeed'],
@@ -1450,7 +1465,8 @@ class CameraRigBase:
 		else:
 			motion = str(self._cp(i, 'motion', ''))
 			rate, amt = self._rateAmt(i, motion)
-			x, y, w, rz = solve2d(motion, now, float(self._cp(i, 'distance', 2.0)), self._rotAngle(i), rate, amt)
+			x, y, w, rz = solve2d(motion, now, float(self._cp(i, 'distance', 2.0)), self._rollAngle(i), rate, amt,
+								  self._phase(i, motion))
 			pos, tg, fv, roll = [x, y, CAM2D_Z], [x, y, 0.0], 45.0, rz
 			ortho = w
 			focus = CAM2D_Z
@@ -2014,8 +2030,9 @@ class CameraRigBase:
 					bad += 0 if self._loadPar(p, name) else 1
 			self.groupNames = self._readGroupNames()
 		self._applyAllGroupMenus()
-		# 3) カメラの値
+		# 3) カメラの値 (ファイルに無い項目は既定値にする。前の値が残らないように)
 		for i, b in enumerate(cams or []):
+			self._resetCamBlock(i)
 			for key, v in fixCamBlock(self.T, b).items():
 				p = self._par('%s%d%s' % (CAM_SEQ, i, key))
 				if p is None:
