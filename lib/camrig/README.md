@@ -27,10 +27,10 @@
 | Cameras 3D / Cameras 2D | Sequence `Cam`（ブロック: 共通の Name / Group / Motion / … / Rotstrength のあとに、モーションごとの見出し `Hdr*` とそのモーションのパラメータ。下の表） |
 | Groups | Sequence `Grp`（ブロック: Label） |
 | Switch | Swgroup / Sworder / Swupdate / Swindex / Swblendtime / Swblendease |
-| Impact | Impact（Pulse）/ Impduration / Impattack / Impattackease / Impreleaseease / Impspinease / Impspin / Impspindir / Impzoom / Impswitchpeak / Impreset（Pulse。インパクトで足した回転を基準の角度へ戻す）/ Impresettime / Impresetease |
+| Impact | Impact（Pulse）/ Impduration / Impattack / Impattackease / Impreleaseease / Impspinease / Impspin / Impspindir / Impzoom / Impswitchpeak（インパクトで足した回転は Control ページの Reset Rotation で戻す） |
 | Effects（3D） | 全カメラ共通の FOV / Shake / DOF: Fxfov（FOV。Dolly Zoom はこの FOV を基準に補正）/ Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius（Shake / DOF を切ると下のパラメータは無効） |
 | Render | Rendergeo / Renderlights（3D）/ Resolution / Bgcolor |
-| Control | Rebuildcams / Checkrotation（3D）/ Rotreset（Reset Rotation: Rotation Strength で足した角度を全カメラ 0 度へ戻す）・Rotresettime・Rotresetease / Activegroup（読み取り専用。Swgroup の名前を式で表示）/ Reordera・Reorderb（Swap A / B。全カメラのメニュー「番号: カメラ名」。グループでは絞らない（グループを変えるたびに項目が変わらないように）。項目は Table DAT `swap_menu` から `menuSource` で読み、拡張は表だけを書き換える（メニューの定義を書き換えるとパラメータのダイアログのスクロールが先頭に戻るため）。項目名 = ブロック番号）・Reorderswap（A と B を入れ替える。今のカメラは入れ替え後の番号に付いていく）/ Reordersort（Sort Cameras by Group: カメラのブロックを Groups ページのグループの順にまとめる。グループ内は今の順、(none) は最後）/ Reordergroupa・Reordergroupb・Reordergroupswap（Swap Group A / B / Swap Groups: グループ A と B の並びを入れ替え、カメラもグループのまとまりごと入れ替える。グループが 2 つ未満のときは無効） |
+| Control | Rebuildcams / Checkrotation（3D）/ Rotreset（Reset Rotation: Rotation Strength で足した角度を全カメラ 0 度へ戻し、インパクトで足した回転（Spin）も 0 へ戻す。以前の Reset Spin（Impreset / Impresettime / Impresetease）は v1.07 でここに統合して廃止）・Rotresettime・Rotresetease（両方の戻りに使う） / Activegroup（読み取り専用。Swgroup の名前を式で表示）/ Reordera・Reorderb（Swap A / B。全カメラのメニュー「番号: カメラ名」。グループでは絞らない（グループを変えるたびに項目が変わらないように）。項目は Table DAT `swap_menu` から `menuSource` で読み、拡張は表だけを書き換える（メニューの定義を書き換えるとパラメータのダイアログのスクロールが先頭に戻るため）。項目名 = ブロック番号）・Reorderswap（A と B を入れ替える。今のカメラは入れ替え後の番号に付いていく）/ Reordersort（Sort Cameras by Group: カメラのブロックを Groups ページのグループの順にまとめる。グループ内は今の順、(none) は最後）/ Reordergroupa・Reordergroupb・Reordergroupswap（Swap Group A / B / Swap Groups: グループ A と B の並びを入れ替え、カメラもグループのまとまりごと入れ替える。グループが 2 つ未満のときは無効） |
 | Preset | Jsonfile / Jsonexport / Jsonimport / Jsonmerge（Merge JSON: ファイルのカメラを今のカメラの後ろに足す） |
 
 カメラのブロックの補足:
@@ -49,6 +49,7 @@ Cam のブロック（CORE_VERSION 7）:
 - **Static** は定点カメラです。3D は `Position`（XYZ。ワールド座標）に置かれ、注視点（Look At / Focus OP）を向きます。Rotation Strength と Effects の Shake は Static でも効きます
 - **Rotation Strength** はロール（2D は rz）を一方向に足し続けます。角速度 = Strength × 30 度/秒。値を変えても角度は跳ばず、そこから速さだけ変わります。Control ページの Reset Rotation で全カメラの角度を 0 度へ戻せます（Reset Rotation Time 秒かけて Ease で。0 ならすぐ。戻している間も Rotation Strength の回転は続きます）
 - Shake の揺れの大きさはカメラから注視点までの距離に比例します
+- CORE_VERSION 9 で Impact ページの Reset Spin（Impreset / Impresettime / Impresetease）を廃止し、Control ページの Reset Rotation に統合しました（Rotation Strength の角度とインパクトの回転を同じ Time / Ease で一緒に戻す）。setup（`rebuild=False` でよい）が古いパラメータを消します。古いプリセットの Impresettime / Impresetease は読み込みで無視します
 - CORE_VERSION 8 で FOV をカメラごとから Effects ページの共通の Fxfov へ移しました（3D の Cam のブロックが 23 → 22 組）。前の版のモジュールは Export JSON → `rebuild=True` で setup → Import JSON で戻します（Fxfov は 1 台目のカメラの FOV になります）
 - CORE_VERSION 7 で廃止: Motionspeed / Motionamount（モーションごとの Speed / Amount に分けた）、Orbitspeed / Rollspeed（Orbit の Speed と Rotation Strength と効果が重なるため）、カメラごとの Shake / DOF（Effects ページへ）。前の版で作ったモジュールは setup が警告を出すので、Export JSON → `rebuild=True` で setup → Import JSON で値を戻してください（読み込みで次のように読み替えます）
   - 2D の Rotate モーションも廃止しました（Static + Rotation Strength と同じ効果）。Rotate のカメラは Static になり、回転数（Motion Speed × Motion Amount 回転/秒）を Rotation Strength に足します（1 回転/秒 = Strength 12）

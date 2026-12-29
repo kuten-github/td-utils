@@ -28,7 +28,7 @@ CookCams / CookOuts / CookState を呼んで行う。
   Impact: Impact (Pulse) / Impduration / Impattack / Impattackease / Impreleaseease / Impspinease / Impspin / Impspindir / Impzoom / Impswitchpeak
   Effects (3D): Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius (全カメラ共通)
   Render: Rendergeo / Renderlights (3D) / Resolution / Bgcolor
-  Control: Rebuildcams / Checkrotation (3D) / Rotreset / Rotresettime / Rotresetease   Preset: Jsonfile / Jsonexport / Jsonimport / Jsonmerge
+  Control: Rebuildcams / Checkrotation (3D) / Rotreset (Rotation Strength の角度とインパクトの回転を戻す) / Rotresettime / Rotresetease   Preset: Jsonfile / Jsonexport / Jsonimport / Jsonmerge
 
 回転の規約 (ROT_ORDER)
   カメラは -Z 方向を向く。向き (カメラ位置 -> 注視点) と roll から
@@ -44,7 +44,7 @@ import os
 import random
 import re
 
-CORE_VERSION = 8                 # このファイルの版 (camrig_setup が古い DAT を検出する)
+CORE_VERSION = 9                 # このファイルの版 (camrig_setup が古い DAT を検出する)
 TAU = math.pi * 2.0
 DIMS = ('3d', '2d')
 CAM_SEQ = 'Cam'                  # カメラの Sequence 名
@@ -581,7 +581,7 @@ class CameraRigBase:
 		self.impact = {'start': 0.0, 'dur': 0.0, 'dir': 1.0, 'peak': True, 'base': 0.0, 'add': 0.0, 'attack': 0.25,
 					   'aease': 'smooth', 'rease': 'expo_out', 'sease': 'smooth',
 					   'rstart': 0.0, 'rdur': 0.0, 'rfrom': 0.0, 'rsease': 'smooth'}
-		#   rstart / rdur / rfrom / rsease = 回転のリセット (Impreset) の開始時刻 / 長さ / 開始時の回転 / イージング
+		#   rstart / rdur / rfrom / rsease = 回転のリセット (Rotreset -> ResetSpin) の開始時刻 / 長さ / 開始時の回転 / イージング
 		self._alt = 1.0                 # Impspindir = alternate 用の次の向き
 		self._prevFwd = None            # 前フレームの出力の視線 (viewspeed 用。3D)
 		self._prevFwdT = 0.0
@@ -721,8 +721,6 @@ class CameraRigBase:
 			self.Update()
 		elif name == 'Impact':
 			self.StartImpact()
-		elif name == 'Impreset':
-			self.ResetSpin()
 		elif name == 'Reorderswap':
 			self.SwapCams()
 		elif name == 'Rotreset':
@@ -1398,12 +1396,14 @@ class CameraRigBase:
 		return self._rotAcc[i] if i < len(self._rotAcc) else 0.0
 
 	def ResetRotation(self, time=None, ease=None):
-		"""Rotation Strength で足した角度を全カメラ 0 度へ戻す (Rotreset)。time 秒かけて ease で戻す (0 = すぐ)。
+		"""Rotation Strength で足した角度を全カメラ 0 度へ戻し、インパクトで足した回転 (Spin) も 0 へ戻す (Rotreset)。
+		   time 秒かけて ease で戻す (0 = すぐ)。
 		   戻している間も Rotation Strength の回転は続く (0 から足し直した角度に、残りの角度を ease で減らして足す)"""
 		if time is None:
 			time = float(self._val('Rotresettime', 0.5))
 		if ease is None:
 			ease = str(self._val('Rotresetease', 'smooth'))
+		self.ResetSpin(time, ease)
 		n = self._camCount()
 		cur = [self._rotAngle(i) for i in range(n)]
 		self._rotAcc = [0.0] * n
@@ -1413,7 +1413,7 @@ class CameraRigBase:
 		else:
 			self._rotReset = {'start': absTime.seconds, 'dur': float(time), 'ease': ease if ease in EASES else 'smooth',
 							  'from': cur}
-		self._log('reset rotation (%d cameras, %.2f s)' % (n, max(time, 0.0)))
+		self._log('reset rotation and impact spin (%d cameras, %.2f s)' % (n, max(time, 0.0)))
 
 	def _stepRot(self, n, now):
 		"""Rotation Strength の角度を一方向に積み上げる (角速度 = Strength x ROT_RATE_DEG 度/秒)"""
@@ -1639,13 +1639,14 @@ class CameraRigBase:
 
 	def ResetSpin(self, time=None, ease=None):
 		"""インパクトで足した回転を 0 (基準の角度) に戻す。time 秒かけて ease で戻る (0 ならすぐ)。
+		   ResetRotation (Rotreset) から呼ばれる (専用のパラメータ Impreset / Impresettime / Impresetease は v1.07 で廃止)。
 		   回転は wrap180 済みなので近い向きに戻る。インパクトのズームの途中ならズームはそのまま続ける"""
 		now = absTime.seconds
 		cur = self._impactSpin(now)
 		if time is None:
-			time = float(self._val('Impresettime', 0.5))
+			time = float(self._val('Rotresettime', 0.5))
 		if ease is None:
-			ease = str(self._val('Impresetease', 'smooth'))
+			ease = str(self._val('Rotresetease', 'smooth'))
 		im = self.impact
 		im.update(base=0.0, add=0.0)          # 今のインパクトの回転の続きも止める
 		if time <= 0.0 or abs(cur) < 1e-9:

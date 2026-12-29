@@ -17,7 +17,7 @@ camrig_setup - camera_rig_3d / camera_rig_2d のセットアップ (td-utils/lib
 			 Impact  : Impact (Pulse) / Imp*
 			 Effects : Fxfov / Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius (3D。全カメラ共通)
 			 Render  : Rendergeo / Renderlights (3D) / Resolution / Bgcolor
-			 Control : Rebuildcams / Checkrotation (3D) / Rotreset / Rotresettime / Rotresetease
+			 Control : Rebuildcams / Checkrotation (3D) / Rotreset (Rotation Strength + Impact Spin) / Rotresettime / Rotresetease
 			 Preset  : Jsonfile / Jsonexport / Jsonimport / Jsonmerge
 	 Sequence の作り方は公式ドキュメントどおり (appendSequence -> ブロック内のパラメータを素の名前で追加 ->
 	 seq.blockSize -> seq.numBlocks)。ブロックのパラメータ名は Cam0name / Grp1label ... (添字のあとは小文字)
@@ -80,9 +80,7 @@ PAGE_LAYOUT = {
 			   ('Impduration', 'Duration {D} (s)', False), ('Impattack', 'Attack {D}', False),
 			   ('Impspin', 'Spin {D}', False), ('Impzoom', 'Zoom {D}', False),
 			   ('Impattackease', 'Attack Ease {D}', False), ('Impreleaseease', 'Release Ease {D}', False),
-			   ('Impspinease', 'Spin Ease {D}', False),
-			   ('Impreset', 'Reset Spin {D}', True), ('Impresettime', 'Reset Time {D} (s)', False),
-			   ('Impresetease', 'Reset Ease {D}', False)),
+			   ('Impspinease', 'Spin Ease {D}', False)),
 	'Effects': (('Headerlens', 'Lens (all cameras)', True), ('Fxfov', 'FOV (deg)', False),
 				('Headershake', 'Shake (all cameras)', True), ('Fxshake', 'Shake', False),
 				('Fxshakespeed', 'Shake Speed', False), ('Fxshakeamount', 'Shake Amount', False),
@@ -91,7 +89,7 @@ PAGE_LAYOUT = {
 	'Render': (('Resolution', 'Resolution', False), ('Bgcolor', 'Background', False),
 			   ('Rendergeo', 'Geometry {D} (null = preview)', False), ('Renderlights', 'Lights {D} (paths, space separated)', False)),
 	'Control': (('Rebuildcams', 'Rebuild Cameras', False), ('Checkrotation', 'Check Rotation', False),
-				('Rotreset', 'Reset Rotation (all cameras)', True), ('Rotresettime', 'Reset Rotation Time (s)', False),
+				('Rotreset', 'Reset Rotation (all cameras + impact spin)', True), ('Rotresettime', 'Reset Rotation Time (s)', False),
 				('Rotresetease', 'Reset Rotation Ease', False),
 				('Activegroup', 'Active Group', True),
 				('Reordera', 'Swap A', False), ('Reorderb', 'Swap B', False),
@@ -290,7 +288,7 @@ class _Builder:
 		if core is None:
 			raise ValueError('[camrig_setup] Text DAT "camrig_core" not found in %s (File = camrig_core.py)' % comp.path)
 		self.M = core.module
-		if getattr(self.M, 'CORE_VERSION', 0) < 8:
+		if getattr(self.M, 'CORE_VERSION', 0) < 9:
 			raise ValueError('[camrig_setup] camrig_core is out of date. Press Reload File on its File page, then run again')
 		if comp.op(extName) is None:
 			raise ValueError('[camrig_setup] extension Text DAT "%s" not found in %s' % (extName, comp.path))
@@ -538,15 +536,12 @@ class _Builder:
 			self.addFloat(pg, 'Impzoom', 'Zoom (-1 = 0.5x in, 1 = 2x out, scales %s)' % ('distance' if self.is3d else 'width'),
 						  0.5, lo=-1.0, hi=1.0, normMin=-1.0, normMax=1.0)
 			self.added.append('Impzoom')
-		if not self.exists('Impreset'):
-			pg.appendPulse('Impreset', label='Reset Spin')
-			self.added.append('Impreset')
-		if not self.exists('Impresettime'):
-			self.addFloat(pg, 'Impresettime', 'Reset Time (s)', 0.5, lo=0.0, normMax=3.0)
-			self.added.append('Impresettime')
-		if not self.exists('Impresetease'):
-			self.addMenu(pg, 'Impresetease', 'Reset Ease', M.EASE_NAMES, M.EASE_NAMES, 'smooth')
-			self.added.append('Impresetease')
+		# Reset Spin (Impreset / Impresettime / Impresetease) は Control ページの Reset Rotation に統合したので消す
+		for name in ('Impreset', 'Impresettime', 'Impresetease'):
+			p = getattr(self.comp.par, name, None)
+			if p is not None:
+				p.destroy()
+				self.log('removed %s (merged into Reset Rotation)' % name)
 		if not self.exists('Impswitchpeak'):
 			self.addToggle(pg, 'Impswitchpeak', 'Switch Peak (Update at peak, no blend)', False)
 			self.added.append('Impswitchpeak')
@@ -641,7 +636,7 @@ class _Builder:
 				self.added.append(name)
 		# Rotation Strength で足した角度を全カメラ 0 度へ戻す (Reset Rotation Time 秒かけて Ease で)
 		if not self.exists('Rotreset'):
-			pg.appendPulse('Rotreset', label='Reset Rotation (all cameras)')
+			pg.appendPulse('Rotreset', label='Reset Rotation (all cameras + impact spin)')
 			self.added.append('Rotreset')
 		if not self.exists('Rotresettime'):
 			self.addFloat(pg, 'Rotresettime', 'Reset Rotation Time (s)', 0.5, lo=0.0, normMax=3.0)
