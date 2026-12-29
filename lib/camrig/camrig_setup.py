@@ -15,9 +15,9 @@ camrig_setup - camera_rig_3d / camera_rig_2d のセットアップ (td-utils/lib
 			 Groups  : Sequence「Grp」(1 ブロック = グループ 1 つ。初期は Group1 / Group2 / Group3 / Group4)
 			 Switch  : Swgroup / Sworder / Swupdate / Swindex / Swblendtime / Swblendease
 			 Impact  : Impact (Pulse) / Imp*
-			 Effects : Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius (3D。全カメラ共通)
+			 Effects : Fxfov / Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius (3D。全カメラ共通)
 			 Render  : Rendergeo / Renderlights (3D) / Resolution / Bgcolor
-			 Control : Rebuildcams / Checkrotation (3D)
+			 Control : Rebuildcams / Checkrotation (3D) / Rotreset / Rotresettime / Rotresetease
 			 Preset  : Jsonfile / Jsonexport / Jsonimport / Jsonmerge
 	 Sequence の作り方は公式ドキュメントどおり (appendSequence -> ブロック内のパラメータを素の名前で追加 ->
 	 seq.blockSize -> seq.numBlocks)。ブロックのパラメータ名は Cam0name / Grp1label ... (添字のあとは小文字)
@@ -34,7 +34,7 @@ INITIAL_CAM = {
 	'3d': {'name': 'cam3d_1', 'group': 'Group1', 'motion': '3d_orbit', 'distance': 10.0},
 	'2d': {'name': 'cam2d_1', 'group': 'Group1', 'motion': '2d_float', 'distance': 2.0},
 }
-CAM_BLOCK_SIZE = {'3d': 23, '2d': 14}    # Cam の 1 ブロックのパラメータ組 (ParGroup) の数 (見出しも 1 組)
+CAM_BLOCK_SIZE = {'3d': 22, '2d': 14}    # Cam の 1 ブロックのパラメータ組 (ParGroup) の数 (見出しも 1 組)
 STATIC_POS = (0.0, 2.5, 10.0)             # Static の Position の初期値 (前の Static の基準の位置に近い)
 SWAP_MENU_SOURCE = "tdu.TableMenu(me.op('swap_menu'), nameCol='name', labelCol='label')"   # Swap A / B の項目
 APERTURE_SCALE = 0.01                    # ぼけの強さ = Aperture x DOF x APERTURE_SCALE
@@ -55,7 +55,7 @@ CAM_LABEL = {'Cam': 'Cameras {D}', 'Grp': 'Groups {D}'}   # Sequence のヘッ�
 CAM_LAYOUT = {
 	'3d': (('name', 'Name', False), ('group', 'Group', False), ('motion', 'Motion', False),
 		   ('target', 'Target', False), ('lookat', 'Look At', False),
-		   ('focusop', 'Focus OP (SOP / POP / Geometry COMP)', False), ('fov', 'FOV (deg)', False),
+		   ('focusop', 'Focus OP (SOP / POP / Geometry COMP)', False),
 		   ('distance', 'Distance', False), ('rotstrength', 'Rotation Strength', False),
 		   ('hdrstatic', 'Static', True), ('position', 'Position', False),
 		   ('hdrorbit', 'Orbit', True), ('orbitrate', 'Speed (rev/s)', False),
@@ -83,13 +83,16 @@ PAGE_LAYOUT = {
 			   ('Impspinease', 'Spin Ease {D}', False),
 			   ('Impreset', 'Reset Spin {D}', True), ('Impresettime', 'Reset Time {D} (s)', False),
 			   ('Impresetease', 'Reset Ease {D}', False)),
-	'Effects': (('Headershake', 'Shake (all cameras)', True), ('Fxshake', 'Shake', False),
+	'Effects': (('Headerlens', 'Lens (all cameras)', True), ('Fxfov', 'FOV (deg)', False),
+				('Headershake', 'Shake (all cameras)', True), ('Fxshake', 'Shake', False),
 				('Fxshakespeed', 'Shake Speed', False), ('Fxshakeamount', 'Shake Amount', False),
 				('Headerdof', 'DOF (all cameras)', True), ('Fxdof', 'DOF', False), ('Fxaperture', 'Aperture', False),
 				('Dofquality', 'DOF Quality (samples)', False), ('Dofmaxradius', 'DOF Max Radius', False)),
 	'Render': (('Resolution', 'Resolution', False), ('Bgcolor', 'Background', False),
 			   ('Rendergeo', 'Geometry {D} (null = preview)', False), ('Renderlights', 'Lights {D} (paths, space separated)', False)),
 	'Control': (('Rebuildcams', 'Rebuild Cameras', False), ('Checkrotation', 'Check Rotation', False),
+				('Rotreset', 'Reset Rotation (all cameras)', True), ('Rotresettime', 'Reset Rotation Time (s)', False),
+				('Rotresetease', 'Reset Rotation Ease', False),
 				('Activegroup', 'Active Group', True),
 				('Reordera', 'Swap A', False), ('Reorderb', 'Swap B', False),
 				('Reorderswap', 'Swap Cameras', False),
@@ -100,7 +103,7 @@ PAGE_LAYOUT = {
 			   ('Jsonmerge', 'Merge JSON (append cameras)', False)),
 }
 # Sequence (Cam* / Grp*) は parexec で見ない (ブロックを消したとき、消えたパラメータで onValueChange が呼ばれて TD が落ちる)
-PAREXEC_PARS = 'Sw* Imp* Json* Reorder* Rebuildcams Checkrotation'
+PAREXEC_PARS = 'Sw* Imp* Json* Reorder* Rotreset Rebuildcams Checkrotation'
 
 CAMS_TEXT = '''"""
 Script CHOP「cams」のコールバック (camrig_setup が書き込む。手で直しても次の setup で上書きされる)
@@ -287,7 +290,7 @@ class _Builder:
 		if core is None:
 			raise ValueError('[camrig_setup] Text DAT "camrig_core" not found in %s (File = camrig_core.py)' % comp.path)
 		self.M = core.module
-		if getattr(self.M, 'CORE_VERSION', 0) < 7:
+		if getattr(self.M, 'CORE_VERSION', 0) < 8:
 			raise ValueError('[camrig_setup] camrig_core is out of date. Press Reload File on its File page, then run again')
 		if comp.op(extName) is None:
 			raise ValueError('[camrig_setup] extension Text DAT "%s" not found in %s' % (extName, comp.path))
@@ -403,7 +406,6 @@ class _Builder:
 			'lookat': lambda: pg.appendXYZ('Lookat', label='Look At'),
 			'position': position,
 			'focusop': lambda: pg.appendOP('Focusop', label='Focus OP'),
-			'fov': lambda: self.addFloat(pg, 'Fov', 'FOV (deg)', 45.0, lo=1.0, hi=170.0, normMin=10.0, normMax=120.0),
 			'distance': distance,
 			'orbitrate': lambda: self.addFloat(pg, 'Orbitrate', 'Speed (rev/s)', 0.1, normMin=-1.0, normMax=1.0),
 			'orbitaxis': lambda: self.addMenu(pg, 'Orbitaxis', 'Axis', M.ORBIT_AXIS_NAMES, M.ORBIT_AXIS_LABELS, 'y'),
@@ -584,6 +586,9 @@ class _Builder:
 				self.log('moving %s to page Effects' % name)
 				self._moved = getattr(self, '_moved', {})
 				self._moved[name] = keep
+		if not self.exists('Fxfov'):
+			self.addFloat(pg, 'Fxfov', 'FOV (deg)', 45.0, lo=1.0, hi=170.0, normMin=10.0, normMax=120.0)
+			self.added.append('Fxfov')
 		if not self.exists('Fxshake'):
 			self.addToggle(pg, 'Fxshake', 'Shake')
 			self.added.append('Fxshake')
@@ -634,6 +639,16 @@ class _Builder:
 			if not self.exists(name):
 				pg.appendPulse(name, label=label)
 				self.added.append(name)
+		# Rotation Strength で足した角度を全カメラ 0 度へ戻す (Reset Rotation Time 秒かけて Ease で)
+		if not self.exists('Rotreset'):
+			pg.appendPulse('Rotreset', label='Reset Rotation (all cameras)')
+			self.added.append('Rotreset')
+		if not self.exists('Rotresettime'):
+			self.addFloat(pg, 'Rotresettime', 'Reset Rotation Time (s)', 0.5, lo=0.0, normMax=3.0)
+			self.added.append('Rotresettime')
+		if not self.exists('Rotresetease'):
+			self.addMenu(pg, 'Rotresetease', 'Reset Rotation Ease', self.M.EASE_NAMES, self.M.EASE_NAMES, 'smooth')
+			self.added.append('Rotresetease')
 		# 廃止: Activecams (Active Group のカメラの一覧。長くて見切れるので Activegroup + Swap のメニューにした)
 		old = getattr(self.comp.par, 'Activecams', None)
 		if old is not None:

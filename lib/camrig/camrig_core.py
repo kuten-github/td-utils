@@ -28,7 +28,7 @@ CookCams / CookOuts / CookState を呼んで行う。
   Impact: Impact (Pulse) / Impduration / Impattack / Impattackease / Impreleaseease / Impspinease / Impspin / Impspindir / Impzoom / Impswitchpeak
   Effects (3D): Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius (全カメラ共通)
   Render: Rendergeo / Renderlights (3D) / Resolution / Bgcolor
-  Control: Rebuildcams / Checkrotation (3D)   Preset: Jsonfile / Jsonexport / Jsonimport / Jsonmerge
+  Control: Rebuildcams / Checkrotation (3D) / Rotreset / Rotresettime / Rotresetease   Preset: Jsonfile / Jsonexport / Jsonimport / Jsonmerge
 
 回転の規約 (ROT_ORDER)
   カメラは -Z 方向を向く。向き (カメラ位置 -> 注視点) と roll から
@@ -44,7 +44,7 @@ import os
 import random
 import re
 
-CORE_VERSION = 7                 # このファイルの版 (camrig_setup が古い DAT を検出する)
+CORE_VERSION = 8                 # このファイルの版 (camrig_setup が古い DAT を検出する)
 TAU = math.pi * 2.0
 DIMS = ('3d', '2d')
 CAM_SEQ = 'Cam'                  # カメラの Sequence 名
@@ -64,7 +64,7 @@ DEF_EL = math.radians(15.0)      # 3D カメラの基準の仰角
 ROT_RATE_DEG = 30.0              # Rotation Strength = 1 のときのロールの角速度 (度/秒)。一方向に足していく
 ROT_DT_MAX = 0.1                 # 1 回の cook で足す時間の上限 (秒。止まっていたあとに角度が跳ばないように)
 PRESET_FORMAT = 'camera_rig_preset'
-PRESET_VERSION = 6               # 6 = モーションごとのパラメータ + effects (共通の Shake / DOF)。5 = 3D / 2D に分けた (dim を持つ)
+PRESET_VERSION = 7               # 7 = FOV を effects (Fxfov) へ。6 = モーションごとのパラメータ + effects (共通の Shake / DOF)。5 = 3D / 2D に分けた (dim を持つ)
 PRESET_SKIP = ('Swindex',)       # 保存しない (読込で切り替えが起きる)
 PRESET_MOTION_ALIAS = {'3d_spiral': '3d_orbit', '3d_pass': '3d_flythrough',
 					   '3d_dolly': '3d_static', '3d_truck': '3d_static', '3d_crane': '3d_static', '3d_arc': '3d_static',
@@ -138,7 +138,7 @@ def enableRules(dim):
 
 
 # 共通の Shake / DOF (Effects ページ。3D)。プリセットの effects の項目
-EFFECT_PARS = ('Fxshake', 'Fxshakespeed', 'Fxshakeamount', 'Fxdof', 'Fxaperture', 'Dofquality', 'Dofmaxradius')
+EFFECT_PARS = ('Fxfov', 'Fxshake', 'Fxshakespeed', 'Fxshakeamount', 'Fxdof', 'Fxaperture', 'Dofquality', 'Dofmaxradius')
 
 _RE_CAM_NAME = re.compile(r'^cam(3d|2d)_(\d+)$')        # カメラの COMP 名
 _RE_CAM_PAR = re.compile(r'^Cam(?:\d+name)?$')           # Sequence のヘッダー / ブロックの Name
@@ -485,7 +485,7 @@ _OLD_RATE_MAP = {
 	'2d': (('panrate', 'speed'), ('panamount', 'amount'), ('zoomrate', 'speed'), ('zoomamount', 'amount'),
 		   ('floatrate', 'speed'), ('floatamount', 'amount')),
 }
-_OLD_CAM_KEYS = ('motionspeed', 'motionamount', 'orbitspeed', 'rollspeed', 'shake', 'shakespeed', 'shakeamount', 'dof', 'aperture',
+_OLD_CAM_KEYS = ('motionspeed', 'motionamount', 'orbitspeed', 'rollspeed', 'shake', 'shakespeed', 'shakeamount', 'dof', 'aperture', 'fov',
 				  'rotaterate', 'hdrrotate')
 
 
@@ -526,8 +526,8 @@ def rotateToStrength(b):
 
 
 def effectsFromCams(cams):
-	"""version 5 以前のプリセット (Shake / DOF がカメラごと) から共通の effects を作る。
-	   Shake / DOF のそれぞれ、有効になっている最初のカメラ (無ければ 1 台目) の値を使う"""
+	"""version 6 以前のプリセット (FOV / Shake / DOF がカメラごと) から共通の effects を作る。
+	   Shake / DOF のそれぞれ、有効になっている最初のカメラ (無ければ 1 台目) の値を使う。FOV は 1 台目"""
 	if not cams:
 		return {}
 
@@ -538,6 +538,8 @@ def effectsFromCams(cams):
 		return cams[0] if isinstance(cams[0], dict) else {}
 
 	out = {}
+	if isinstance(cams[0], dict) and 'fov' in cams[0]:
+		out['Fxfov'] = cams[0]['fov']
 	for flag, keys in (('shake', (('shake', 'Fxshake'), ('shakespeed', 'Fxshakespeed'), ('shakeamount', 'Fxshakeamount'))),
 					   ('dof', (('dof', 'Fxdof'), ('aperture', 'Fxaperture')))):
 		b = first(flag)
@@ -564,6 +566,8 @@ class CameraRigBase:
 		self._errSeen = set()
 		self._rotAcc = []               # カメラごとの Rotation Strength の積み上げ角 (度)
 		self._rotT = None               # 前回の積み上げの時刻 (秒)
+		self._rotOut = []               # カメラごとの今の角度 (積み上げ角 + リセット中の残り)
+		self._rotReset = None           # Reset Rotation の状態: start / dur / ease / from (リセット前の角度のリスト)
 		self._snapKey = None
 		self._snapVal = None
 		self._jsonKey = {}              # 行 -> 最後に読んだ JSON の文字列 (acts / dirs のキャッシュ)
@@ -721,6 +725,8 @@ class CameraRigBase:
 			self.ResetSpin()
 		elif name == 'Reorderswap':
 			self.SwapCams()
+		elif name == 'Rotreset':
+			self.ResetRotation()
 		elif name == 'Reordersort':
 			self.SortCamsByGroup()
 		elif name == 'Reordergroupswap':
@@ -1328,8 +1334,9 @@ class CameraRigBase:
 		return rate, amt
 
 	def _effects(self):
-		"""共通の Shake / DOF (Effects ページ)"""
-		return dict(shake=bool(self._val('Fxshake', False)),
+		"""共通の FOV / Shake / DOF (Effects ページ)"""
+		return dict(fov=float(self._val('Fxfov', 45.0)),
+					shake=bool(self._val('Fxshake', False)),
 					shakeAmt=float(self._val('Fxshakeamount', 0.5)),
 					shakeSpeed=float(self._val('Fxshakespeed', 1.0)),
 					dof=1.0 if self._val('Fxdof', False) else 0.0,
@@ -1342,7 +1349,7 @@ class CameraRigBase:
 		fx = fx or self._effects()
 		return dict(motion=motion, rate=rate, amt=amt,
 					dist=float(self._cp(i, 'distance', 10.0)),
-					fov=float(self._cp(i, 'fov', 45.0)),
+					fov=fx['fov'],
 					rot=self._rotAngle(i),
 					tgt=self._target(i, motion),
 					staticPos=self._staticPos(i),
@@ -1359,7 +1366,27 @@ class CameraRigBase:
 		return (float(self._cp(i, 'positionx', 0.0)), float(self._cp(i, 'positiony', 0.0)), float(self._cp(i, 'positionz', 0.0)))
 
 	def _rotAngle(self, i):
+		if i < len(self._rotOut):
+			return self._rotOut[i]
 		return self._rotAcc[i] if i < len(self._rotAcc) else 0.0
+
+	def ResetRotation(self, time=None, ease=None):
+		"""Rotation Strength で足した角度を全カメラ 0 度へ戻す (Rotreset)。time 秒かけて ease で戻す (0 = すぐ)。
+		   戻している間も Rotation Strength の回転は続く (0 から足し直した角度に、残りの角度を ease で減らして足す)"""
+		if time is None:
+			time = float(self._val('Rotresettime', 0.5))
+		if ease is None:
+			ease = str(self._val('Rotresetease', 'smooth'))
+		n = self._camCount()
+		cur = [self._rotAngle(i) for i in range(n)]
+		self._rotAcc = [0.0] * n
+		if time <= 0.0:
+			self._rotReset = None
+			self._rotOut = [0.0] * n
+		else:
+			self._rotReset = {'start': absTime.seconds, 'dur': float(time), 'ease': ease if ease in EASES else 'smooth',
+							  'from': cur}
+		self._log('reset rotation (%d cameras, %.2f s)' % (n, max(time, 0.0)))
 
 	def _stepRot(self, n, now):
 		"""Rotation Strength の角度を一方向に積み上げる (角速度 = Strength x ROT_RATE_DEG 度/秒)"""
@@ -1372,6 +1399,17 @@ class CameraRigBase:
 			except Exception:
 				pass
 		self._rotAcc = acc
+		out = list(acc)
+		rr = self._rotReset
+		if rr is not None:
+			x = (now - rr['start']) / rr['dur'] if rr['dur'] > 0 else 1.0
+			if x >= 1.0:
+				self._rotReset = None
+			else:
+				k = 1.0 - _ease(rr['ease'], max(0.0, x))
+				fr = rr['from']
+				out = [wrap180(acc[i] + (fr[i] if i < len(fr) else 0.0) * k) for i in range(n)]
+		self._rotOut = out
 
 	def _computeCam(self, i, now, fx=None):
 		"""ブロック i の cams の 1 サンプル分 (CAM_CHANS の dict)。fx = 共通の Shake / DOF (_effects)"""
@@ -1612,6 +1650,11 @@ class CameraRigBase:
 		st['prev'] = newPos.get(st['prev'], st['prev'])
 		self._fitActs(n, absTime.seconds)
 		rot = self._rotAcc[:n] + [0.0] * max(0, n - len(self._rotAcc))
+		rout = self._rotOut[:n] + [0.0] * max(0, n - len(self._rotOut))
+		self._rotOut = [rout[o] for o in order]
+		if self._rotReset is not None:
+			fr = self._rotReset['from'][:n] + [0.0] * max(0, n - len(self._rotReset['from']))
+			self._rotReset['from'] = [fr[o] for o in order]
 		self.acts = [self.acts[o] for o in order]
 		self.dirs = [self.dirs[o] for o in order]
 		self._rotAcc = [rot[o] for o in order]
@@ -1897,10 +1940,14 @@ class CameraRigBase:
 		g = data.get('groups')
 		if g is not None and (not isinstance(g, list) or any(not isinstance(x, str) for x in g)):
 			raise ValueError('"groups" must be an array of strings: %s' % path)
-		if (ver < 6 or data.get('effects') is None) and self.is3d and cams:
+		if self.is3d and cams:
 			fx = effectsFromCams(cams)
-			if fx and data.get('effects') is None:
+			eff = data.get('effects')
+			if fx and eff is None:
 				data['effects'] = fx
+				old = ver if old is None else old
+			elif isinstance(eff, dict) and 'Fxfov' not in eff and 'Fxfov' in fx:
+				eff['Fxfov'] = fx['Fxfov']            # version 6: FOV はカメラごと -> 1 台目の FOV
 				old = ver if old is None else old
 		for key in ('switch', 'impact', 'effects'):
 			v = data.get(key)

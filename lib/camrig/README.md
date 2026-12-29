@@ -28,9 +28,9 @@
 | Groups | Sequence `Grp`（ブロック: Label） |
 | Switch | Swgroup / Sworder / Swupdate / Swindex / Swblendtime / Swblendease |
 | Impact | Impact（Pulse）/ Impduration / Impattack / Impattackease / Impreleaseease / Impspinease / Impspin / Impspindir / Impzoom / Impswitchpeak / Impreset（Pulse。インパクトで足した回転を基準の角度へ戻す）/ Impresettime / Impresetease |
-| Effects（3D） | 全カメラ共通の Shake / DOF: Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius（Shake / DOF を切ると下のパラメータは無効） |
+| Effects（3D） | 全カメラ共通の FOV / Shake / DOF: Fxfov（FOV。Dolly Zoom はこの FOV を基準に補正）/ Fxshake / Fxshakespeed / Fxshakeamount / Fxdof / Fxaperture / Dofquality / Dofmaxradius（Shake / DOF を切ると下のパラメータは無効） |
 | Render | Rendergeo / Renderlights（3D）/ Resolution / Bgcolor |
-| Control | Rebuildcams / Checkrotation（3D）/ Activegroup（読み取り専用。Swgroup の名前を式で表示）/ Reordera・Reorderb（Swap A / B。全カメラのメニュー「番号: カメラ名」。グループでは絞らない（グループを変えるたびに項目が変わらないように）。項目は Table DAT `swap_menu` から `menuSource` で読み、拡張は表だけを書き換える（メニューの定義を書き換えるとパラメータのダイアログのスクロールが先頭に戻るため）。項目名 = ブロック番号）・Reorderswap（A と B を入れ替える。今のカメラは入れ替え後の番号に付いていく）/ Reordersort（Sort Cameras by Group: カメラのブロックを Groups ページのグループの順にまとめる。グループ内は今の順、(none) は最後）/ Reordergroupa・Reordergroupb・Reordergroupswap（Swap Group A / B / Swap Groups: グループ A と B の並びを入れ替え、カメラもグループのまとまりごと入れ替える。グループが 2 つ未満のときは無効） |
+| Control | Rebuildcams / Checkrotation（3D）/ Rotreset（Reset Rotation: Rotation Strength で足した角度を全カメラ 0 度へ戻す）・Rotresettime・Rotresetease / Activegroup（読み取り専用。Swgroup の名前を式で表示）/ Reordera・Reorderb（Swap A / B。全カメラのメニュー「番号: カメラ名」。グループでは絞らない（グループを変えるたびに項目が変わらないように）。項目は Table DAT `swap_menu` から `menuSource` で読み、拡張は表だけを書き換える（メニューの定義を書き換えるとパラメータのダイアログのスクロールが先頭に戻るため）。項目名 = ブロック番号）・Reorderswap（A と B を入れ替える。今のカメラは入れ替え後の番号に付いていく）/ Reordersort（Sort Cameras by Group: カメラのブロックを Groups ページのグループの順にまとめる。グループ内は今の順、(none) は最後）/ Reordergroupa・Reordergroupb・Reordergroupswap（Swap Group A / B / Swap Groups: グループ A と B の並びを入れ替え、カメラもグループのまとまりごと入れ替える。グループが 2 つ未満のときは無効） |
 | Preset | Jsonfile / Jsonexport / Jsonimport / Jsonmerge（Merge JSON: ファイルのカメラを今のカメラの後ろに足す） |
 
 カメラのブロックの補足:
@@ -39,16 +39,17 @@ Cam のブロック（CORE_VERSION 7）:
 
 | | 3D | 2D |
 |---|---|---|
-| 共通 | Name / Group / Motion / Target / Lookat / Focusop / Fov / Distance / Rotstrength | Name / Group / Motion / Distance / Rotstrength |
+| 共通 | Name / Group / Motion / Target / Lookat / Focusop / Distance / Rotstrength | Name / Group / Motion / Distance / Rotstrength |
 | 見出しとその下 | **Static**: Position（XYZ）<br>**Orbit**: Orbitrate（周/秒）/ Orbitaxis / Axisoffset<br>**Fly-through**: Flyrate（往復/秒）/ Flysway / Theta / Phi<br>**Dolly Zoom**: Dollyrate（往復/秒）/ Dollydepth | **Pan**: Panrate / Panamount<br>**Zoom**: Zoomrate / Zoomamount<br>**Float**: Floatrate / Floatamount |
-| ブロックの組の数 | 23 | 14 |
+| ブロックの組の数 | 22 | 14 |
 
 - 見出し（`Hdrstatic` / `Hdrorbit` …）は Header です。見出しとその下のパラメータは、そのモーションのときだけ有効になります
 - 3D: Static では Distance が無効（Position に置く）。Fly-through は常に Look At を見るので Target / Focus OP が無効。それ以外は Target に合わせて Look At / Focus OP のどちらかが有効
 - 有効 / 無効は `enableExpr`（式）で決めます。`enableExpr` と `enable` は Sequence の全ブロックで共有されるので、式はブロックの番号を書かず `me.curPar.sequenceBlock.par.Motion` のように評価中のブロックを見ます。拡張はメニューを変えるたびにパラメータを書き換えません
 - **Static** は定点カメラです。3D は `Position`（XYZ。ワールド座標）に置かれ、注視点（Look At / Focus OP）を向きます。Rotation Strength と Effects の Shake は Static でも効きます
-- **Rotation Strength** はロール（2D は rz）を一方向に足し続けます。角速度 = Strength × 30 度/秒。値を変えても角度は跳ばず、そこから速さだけ変わります
+- **Rotation Strength** はロール（2D は rz）を一方向に足し続けます。角速度 = Strength × 30 度/秒。値を変えても角度は跳ばず、そこから速さだけ変わります。Control ページの Reset Rotation で全カメラの角度を 0 度へ戻せます（Reset Rotation Time 秒かけて Ease で。0 ならすぐ。戻している間も Rotation Strength の回転は続きます）
 - Shake の揺れの大きさはカメラから注視点までの距離に比例します
+- CORE_VERSION 8 で FOV をカメラごとから Effects ページの共通の Fxfov へ移しました（3D の Cam のブロックが 23 → 22 組）。前の版のモジュールは Export JSON → `rebuild=True` で setup → Import JSON で戻します（Fxfov は 1 台目のカメラの FOV になります）
 - CORE_VERSION 7 で廃止: Motionspeed / Motionamount（モーションごとの Speed / Amount に分けた）、Orbitspeed / Rollspeed（Orbit の Speed と Rotation Strength と効果が重なるため）、カメラごとの Shake / DOF（Effects ページへ）。前の版で作ったモジュールは setup が警告を出すので、Export JSON → `rebuild=True` で setup → Import JSON で値を戻してください（読み込みで次のように読み替えます）
   - 2D の Rotate モーションも廃止しました（Static + Rotation Strength と同じ効果）。Rotate のカメラは Static になり、回転数（Motion Speed × Motion Amount 回転/秒）を Rotation Strength に足します（1 回転/秒 = Strength 12）
   - Orbit の Speed = 前の Motion Speed × Motion Amount。それ以外のモーションの Speed / Amount = 前の Motion Speed / Motion Amount
@@ -74,14 +75,14 @@ TD は Sequence のブロック番号ごとに定義（ラベル・メニュー�
 
 例: `cam3d` `tx3d` `rz3d` `theta3d` `speed2d`。
 
-## プリセット（version 6）
+## プリセット（version 7）
 
 ```json
-{"format": "camera_rig_preset", "version": 6, "dim": "3d",
+{"format": "camera_rig_preset", "version": 7, "dim": "3d",
  "cameras": [...], "groups": [...], "switch": {...}, "impact": {...}, "effects": {...}}
 ```
 
-version 5 のファイルも読めます（カメラのブロックを今の形に読み替え、effects はカメラごとの Shake / DOF から作ります）。
+version 5 / 6 のファイルも読めます（カメラのブロックを今の形に読み替え、effects はカメラごとの Shake / DOF から作ります。FOV は 1 台目のカメラの FOV を Fxfov にします）。
 
 3D / 2D が 1 つだった旧 camera_rig のファイル（version 4 以前）も読めます。そのモジュールの次元の部分だけを読みます（S3d* / S2d* → Sw*、I3d* / I2d* → Imp*）。
 
